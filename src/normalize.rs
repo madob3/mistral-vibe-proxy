@@ -1,5 +1,4 @@
-//! Rewrites Mistral's chunked content arrays into the OpenAI-compatible
-//! stream/completion shape.
+//! Translates reasoning between Mistral and OpenAI-compatible chat clients.
 //!
 //! Mistral reasoning models (the GLM family, Magistral) emit
 //! `delta.content` / `message.content` as an array of chunks:
@@ -15,7 +14,7 @@
 //! DeepSeek convention the AI SDK maps to reasoning parts), `text` becomes
 //! the plain string `content`. Everything else passes through untouched.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use std::task::Poll;
 
@@ -49,16 +48,45 @@ pub fn normalize_completion(body: &mut Value) {
     }
 }
 
-/// Strip fields from an outgoing chat request that Mistral's API rejects as
-/// extra inputs. OpenCode (AI SDK) round-trips the `reasoning_content` we add
-/// to streamed assistant deltas back into subsequent requests, and upstream
-/// answers 422 "Extra inputs are not permitted" for it.
-pub fn sanitize_request(body: &mut Value) {
-    if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
-        for message in messages {
-            if let Some(obj) = message.as_object_mut() {
-                obj.remove("reasoning_content");
+/// Replay client reasoning text as native thinking chunks in assistant history.
+pub fn normalize_request(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages.iter_mut().filter_map(Value::as_object_mut) {
+        let reasoning_fields = [
+            message.remove("reasoning_content"),
+            message.remove("reasoning"),
+        ];
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(reasoning) = reasoning_fields
+            .iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|text| !text.is_empty())
+        else {
+            continue;
+        };
+        let thinking = json!({
+            "type": "thinking",
+            "thinking": [{"type": "text", "text": reasoning}],
+        });
+        let content = message.entry("content").or_insert(Value::Null);
+        match content {
+            Value::Array(chunks) => {
+                if !chunks.iter().any(|chunk| chunk["type"] == "thinking") {
+                    chunks.insert(0, thinking);
+                }
             }
+            Value::String(text) if !text.is_empty() => {
+                *content = Value::Array(vec![thinking, json!({"type": "text", "text": text})]);
+            }
+            Value::Null | Value::String(_) => {
+                *content = Value::Array(vec![thinking]);
+            }
+            _ => {}
         }
     }
 }
@@ -173,7 +201,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn thinking_and_text_chunks_flatten() {
@@ -194,6 +221,50 @@ mod tests {
         let delta = &ev["choices"][0]["delta"];
         assert_eq!(delta["content"], "ok");
         assert_eq!(delta["reasoning_content"], "hmm");
+    }
+
+    #[test]
+    fn stream_normalization_preserves_message_and_tool_call_indexes() {
+        let calls = json!([
+            {"index": 1, "id": "lookup-02", "type": "function",
+             "function": {"name": "lookup", "arguments": "{\"id\":2}"}},
+            {"index": 0, "id": "lookup-01", "type": "function",
+             "function": {"name": "lookup", "arguments": "{\"id\":1}"}}
+        ]);
+        let tool_only = json!({
+            "index": 0,
+            "delta": {"index": 0, "tool_calls": [
+                {"index": 0, "function": {"arguments": "}"}}
+            ]},
+            "finish_reason": null
+        });
+        let event = json!({"object": "chat.completion.chunk", "choices": [
+            {
+                "index": 1,
+                "delta": {
+                    "index": 2,
+                    "content": [{"type": "thinking", "thinking": [
+                        {"type": "text", "text": "Use both lookups."}
+                    ]}],
+                    "tool_calls": calls
+                },
+                "finish_reason": null
+            },
+            tool_only
+        ]});
+        let mut expected = event.clone();
+        let delta = expected["choices"][0]["delta"].as_object_mut().unwrap();
+        delta.remove("content");
+        delta.insert("reasoning_content".into(), json!("Use both lookups."));
+
+        let normalized = normalize_chunk_event(&event.to_string()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&normalized).unwrap(),
+            expected
+        );
+
+        let next_event = json!({"object": "chat.completion.chunk", "choices": [tool_only]});
+        assert_eq!(normalize_chunk_event(&next_event.to_string()), None);
     }
 
     #[test]
@@ -259,20 +330,155 @@ mod tests {
     }
 
     #[test]
-    fn request_sanitizer_strips_reasoning_content() {
+    fn follow_up_request_replays_reasoning_from_a_completion() {
+        let assistant = json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": "Use both lookups."}]}
+            ],
+            "tool_calls": [
+                {"id": "lookup-01", "type": "function",
+                 "function": {"name": "lookup", "arguments": "{\"id\":1}"}},
+                {"id": "lookup-02", "type": "function",
+                 "function": {"name": "lookup", "arguments": "{\"id\":2}"}}
+            ]
+        });
+        let mut completion = json!({"choices": [{"message": assistant}]});
+        normalize_completion(&mut completion);
         let mut body = json!({
             "model": "zai-glm-5-3-flash",
             "messages": [
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": "ok", "reasoning_content": "hmm"},
-                {"role": "user", "content": "bye"}
+                {"role": "user", "content": "Find and compare the two records."},
+                completion["choices"][0]["message"],
+                {"role": "tool", "tool_call_id": "lookup-02", "content": "record 2"},
+                {"role": "tool", "tool_call_id": "lookup-01", "content": "record 1"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "sort-recs", "type": "function",
+                     "function": {"name": "sort", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "sort-recs", "content": "records sorted"},
+                {"role": "assistant", "content": "Record 1 comes first.", "reasoning": "Compare order."},
+                {"role": "user", "content": "What about record 2?"}
             ]
         });
-        sanitize_request(&mut body);
-        let messages = body["messages"].as_array().unwrap();
-        assert!(messages
-            .iter()
-            .all(|m| m.get("reasoning_content").is_none()));
-        assert_eq!(messages[1]["content"], "ok");
+        let mut expected = body.clone();
+        expected["messages"][1] = assistant;
+        expected["messages"][6] = json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": "Compare order."}]},
+                {"type": "text", "text": "Record 1 comes first."}
+            ]
+        });
+
+        normalize_request(&mut body);
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn reasoning_alias_replays_on_a_tool_call_without_answer_text() {
+        let tool_calls = json!([{
+            "id": "lookup-1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{}"}
+        }]);
+        for content in [None, Some(Value::Null), Some(json!(""))] {
+            let mut message = json!({
+                "role": "assistant",
+                "reasoning": "  look it up\n",
+                "tool_calls": tool_calls
+            });
+            if let Some(content) = content {
+                message["content"] = content;
+            }
+            let mut body = json!({"messages": [message]});
+
+            normalize_request(&mut body);
+            assert_eq!(
+                body["messages"][0],
+                json!({
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": [{"type": "text", "text": "  look it up\n"}]}
+                    ],
+                    "tool_calls": tool_calls
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_content_takes_precedence_over_the_alias_when_nonempty() {
+        for (reasoning_content, expected) in [
+            (json!("primary"), "primary"),
+            (json!(""), "alternate"),
+            (Value::Null, "alternate"),
+            (json!({"text": "invalid"}), "alternate"),
+        ] {
+            let mut body = json!({"messages": [{
+                "role": "assistant",
+                "content": "answer",
+                "reasoning_content": reasoning_content,
+                "reasoning": "alternate"
+            }]});
+
+            normalize_request(&mut body);
+            assert_eq!(
+                body["messages"][0],
+                json!({
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": [{"type": "text", "text": expected}]},
+                        {"type": "text", "text": "answer"}
+                    ]
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn request_normalization_preserves_native_content_chunks() {
+        let native = json!([
+            {"type": "thinking", "thinking": [{"type": "text", "text": "native"}], "signature": "sig"},
+            {"type": "text", "text": "answer"}
+        ]);
+        let text = json!({"type": "text", "text": "already chunked"});
+        let mut body = json!({"messages": [
+            {"role": "assistant", "content": native, "reasoning_content": "native"},
+            {"role": "assistant", "content": [text], "reasoning": "replayed"}
+        ]});
+
+        normalize_request(&mut body);
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "assistant", "content": native},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": [{"type": "text", "text": "replayed"}]},
+                    text
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn request_normalization_drops_unusable_reasoning_fields() {
+        let mut body = json!({"messages": [
+            {"role": "assistant", "content": "answer", "reasoning_content": "", "reasoning": false},
+            {"role": "user", "content": "question", "reasoning_content": "ignored"},
+            {"role": "system", "content": "instructions", "reasoning": "ignored"},
+            {"role": "assistant", "content": null}
+        ]});
+
+        normalize_request(&mut body);
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "assistant", "content": "answer"},
+                {"role": "user", "content": "question"},
+                {"role": "system", "content": "instructions"},
+                {"role": "assistant", "content": null}
+            ])
+        );
     }
 }

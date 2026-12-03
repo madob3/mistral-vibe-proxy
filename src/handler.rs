@@ -319,7 +319,7 @@ async fn forward(
             Some(mut v) => {
                 map_request_model(&state.models, &mut v);
                 if is_chat_completions {
-                    normalize::sanitize_request(&mut v);
+                    normalize::normalize_request(&mut v);
                     let call_type = match headers
                         .get(CALL_TYPE_HEADER)
                         .and_then(|v| v.to_str().ok())
