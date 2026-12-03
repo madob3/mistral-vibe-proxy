@@ -96,7 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/health", get(handler::health))
         .route("/v1/models", get(handler::models_route))
         .route("/models", get(handler::models_route))
-        // Everything else is forwarded to the Mistral API verbatim,
+        // Everything else is forwarded to the Mistral API,
         // including POST /v1/chat/completions (streaming and tools).
         .fallback(any(handler::proxy_any))
         .with_state(state);

@@ -13,7 +13,7 @@ Written in Rust (axum + reqwest).
   - `accept: text/event-stream` / `application/json` following the request's `stream` flag, like the mistralai SDK
   - `call_type` is `main_call` on a session's first completion and `secondary_call` afterwards; override with `x-vibe-call-type`
   - a missing `model` defaults to `mistral-large-4-0` (vibe 3.2.0's active model)
-- **Client identity scrubbing**: the caller's `user-agent` and any `x-vibe-*` / `x-opencode-*` headers never reach upstream.
+- **Request header allowlist**. The proxy copies only `Content-Type` and `Content-Encoding` from client requests. It sets upstream authentication from Vibe's key and applies the affinity and request metadata rules above.
 - **Key resolution, mirroring `vibe` itself** (env wins, re-read every 60 s):
   1. `MISTRAL_API_KEY` in the proxy's environment
   2. `MISTRAL_API_KEY` in `$VIBE_HOME/.env` (default `~/.vibe/.env`)

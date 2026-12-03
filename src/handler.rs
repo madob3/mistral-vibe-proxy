@@ -1,10 +1,9 @@
 //! Transparent proxying to Mistral's OpenAI-compatible API.
 //!
-//! Requests are forwarded verbatim (method, path, query, JSON body) with the
-//! Authorization header replaced by the key vibe stores; responses —
-//! including SSE streams — are relayed byte-for-byte. Model ids that match a
-//! Vibe alias in `$VIBE_HOME/config.toml` are mapped onto the provider model
-//! name, and `/v1/models` merges Vibe's aliases into the upstream list.
+//! Upstream requests use the key Vibe stores and an allowlist of client
+//! headers. Model ids that match a Vibe alias in `$VIBE_HOME/config.toml`
+//! are mapped onto the provider model name, and `/v1/models` merges Vibe's
+//! aliases into the upstream list.
 //!
 //! Additional features:
 //! - Forwards x-affinity header (or uses a generated session ID) for Mistral's prompt cache
@@ -31,21 +30,8 @@ use crate::normalize;
 use crate::overflow::rewrite_overflow_response;
 use crate::vibe::{self, VibeIdentity};
 
-/// Request headers never forwarded upstream.
-const HOP_HEADERS: [&str; 7] = [
-    "host",
-    "authorization",
-    "content-length",
-    "connection",
-    "accept-encoding",
-    "transfer-encoding",
-    "user-agent",
-];
-
-/// Request-header prefixes never forwarded upstream: proxy-local control
-/// headers (`x-vibe-*` overrides, OpenCode session ids), not part of vibe's
-/// fingerprint.
-const HOP_HEADER_PREFIXES: [&str; 2] = ["x-vibe-", "x-opencode-"];
+/// Client headers copied directly upstream to describe the request body.
+const ALLOWED_CLIENT_HEADERS: [HeaderName; 2] = [header::CONTENT_TYPE, header::CONTENT_ENCODING];
 
 /// Response headers never relayed downstream.
 const RESP_DROP_HEADERS: [&str; 2] = ["content-length", "transfer-encoding"];
@@ -405,24 +391,7 @@ async fn forward(
         );
     }
 
-    for (name, value) in headers.iter() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if HOP_HEADERS.contains(&lower.as_str())
-            || HOP_HEADER_PREFIXES.iter().any(|p| lower.starts_with(p))
-        {
-            continue;
-        }
-        // Skip headers we've already set
-        if lower == AFFINITY_HEADER
-            || lower == SESSION_ID_HEADER
-            || lower == header::ACCEPT.as_str()
-        {
-            continue;
-        }
-        if let Ok(hv) = HeaderValue::from_bytes(value.as_bytes()) {
-            req = req.header(name, hv);
-        }
-    }
+    req = sanitize_request_headers(req, &headers);
 
     let upstream_resp = match req.body(reqwest::Body::from(body)).send().await {
         Ok(r) => r,
@@ -566,7 +535,19 @@ async fn forward(
     response.body(Body::from_stream(stream)).unwrap()
 }
 
-/// Axum extractor glue: any method, any path, forwarded verbatim.
+fn sanitize_request_headers(
+    mut request: reqwest::RequestBuilder,
+    headers: &HeaderMap,
+) -> reqwest::RequestBuilder {
+    for name in ALLOWED_CLIENT_HEADERS {
+        for value in headers.get_all(&name) {
+            request = request.header(&name, value);
+        }
+    }
+    request
+}
+
+/// Axum extractor glue for forwarded routes.
 pub async fn proxy_any(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
@@ -599,4 +580,48 @@ pub fn build_client(timeout: Duration) -> reqwest::Client {
         .connect_timeout(Duration::from_secs(30))
         .build()
         .expect("failed to build HTTP client")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwards_only_allowlisted_client_headers() {
+        let mut headers = HeaderMap::new();
+        for name in [
+            "authorization",
+            "x-api-key",
+            "cookie",
+            "proxy-authorization",
+            "x-custom-token",
+            "x-opencode-session-id",
+            "x-vibe-call-type",
+            "x-affinity",
+            "user-agent",
+            "accept",
+        ] {
+            headers.insert(name, HeaderValue::from_static("client-value"));
+        }
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.append(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        headers.append(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
+
+        let request = reqwest::Client::new()
+            .post("http://127.0.0.1/chat/completions")
+            .bearer_auth("upstream-key");
+        let request = sanitize_request_headers(request, &headers).build().unwrap();
+        let upstream = request.headers();
+
+        assert_eq!(upstream.len(), 4);
+        assert_eq!(upstream[header::AUTHORIZATION], "Bearer upstream-key");
+        assert_eq!(upstream[header::CONTENT_TYPE], "application/json");
+        assert!(upstream
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .eq(["gzip", "br"]));
+    }
 }
