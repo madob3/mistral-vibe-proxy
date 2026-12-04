@@ -24,7 +24,7 @@ Written in Rust with axum and wreq.
   2. `MISTRAL_API_KEY` in `$VIBE_HOME/.env` (default `~/.vibe/.env`)
   3. OS keyring via `secret-tool`: service `ai.mistral.vibe` (legacy `vibe`), account `MISTRAL_API_KEY`
 - **Supported API routes** are `POST /v1/chat/completions` and `GET /v1/models`, with aliases at `/chat/completions` and `/models`. Health checks are served locally at `/`, `/health`, and `/healthz`. Unknown paths return `404` and unsupported methods on known paths return `405`.
-- **`/v1/models`** gets model IDs from Mistral's Vibe catalog (`GET /v1/model-catalog?surface=vibe-code`) and returns them in OpenAI's `{"object":"list","data":[...]}` format. The list is empty if the catalog is unavailable.
+- **`/v1/models`** forwards Mistral's `GET /v1/models` response, including the status and full model metadata.
 - **Chat model IDs** are sent to Mistral as supplied.
 - **`x-affinity`**: the proxy uses the first available session key from `x-affinity`, `x-opencode-session-id`, or a nonblank `prompt_cache_key` string in the chat request body that can be sent as a header value. It uses the same key for upstream affinity and `metadata.session_id`, and remembers the latest turn for up to 10,000 sessions. Requests without a session key get a fresh affinity ID.
 - **Context-overflow rewriting**: upstream `400` responses of the form `Prompt N > M maximum context length` are rewritten into the common `context_length_exceeded` form, so clients (e.g. OpenCode) recognize them and can compact + retry.

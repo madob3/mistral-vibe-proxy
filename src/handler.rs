@@ -6,7 +6,6 @@
 //! - Forwards x-affinity header (or uses a generated session ID) for Mistral's prompt cache
 //! - Rewrites Mistral's context overflow errors to OpenCode-compatible format
 
-use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -51,7 +50,7 @@ const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
 const SESSION_CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 pub struct AppState {
-    /// Shared client for the model catalog and native HTTPS.
+    /// Shared client for model listing and native HTTPS.
     pub client: wreq::Client,
     pub python_tls: Option<PythonTls>,
     pub upstream_timeout: Duration,
@@ -151,82 +150,50 @@ pub async fn health() -> impl IntoResponse {
     (StatusCode::OK, "I'm alive!")
 }
 
-/// Return Mistral's Vibe catalog in the OpenAI model list format.
-async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
-    if let Err(resp) = check_auth(state, headers) {
-        return *resp;
-    }
-
-    let ids = match key::resolve_api_key() {
-        Some(key) => {
-            catalog_ids(
-                &state.client,
-                &state.api_base,
-                &key,
-                state.python_tls.as_ref(),
-            )
-            .await
+async fn forward_models(state: &AppState, key: &str) -> Response {
+    let request = vibe::models_request(&state.client, &state.api_base, key);
+    let upstream = match PythonTls::send(state.python_tls.as_ref(), request).await {
+        Ok(response) => response,
+        Err(error) => {
+            warn!("upstream /models request failed: {error}");
+            return openai_error(
+                StatusCode::BAD_GATEWAY,
+                "Mistral model list request failed".to_string(),
+                "server_error",
+            );
         }
-        None => Vec::new(),
     };
 
-    let mut seen = HashSet::new();
-    let data: Vec<Value> = ids
+    let status = upstream.status();
+    let mut headers = upstream.headers().clone();
+    let connection_headers: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
         .iter()
-        .filter(|id| seen.insert(*id))
-        .map(|id| {
-            serde_json::json!({
-                "id": id,
-                "object": "model",
-                "owned_by": "mistralai",
-            })
-        })
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| name.trim().parse().ok())
         .collect();
-
-    Json(serde_json::json!({ "object": "list", "data": data })).into_response()
-}
-
-/// Fetch the IDs needed for the OpenAI model listing from Vibe's catalog.
-async fn catalog_ids(
-    client: &wreq::Client,
-    api_base: &str,
-    key: &str,
-    python_tls: Option<&PythonTls>,
-) -> Vec<String> {
-    #[derive(serde::Deserialize)]
-    struct Catalog {
-        models: Vec<Value>,
+    for name in connection_headers {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
     }
 
-    let request = vibe::model_catalog_request(client, api_base, key);
-    let response = match PythonTls::send(python_tls, request).await {
-        Ok(response) if response.status().is_success() => response,
-        Ok(response) => {
-            warn!("upstream /model-catalog returned {}", response.status());
-            return Vec::new();
-        }
-        Err(error) => {
-            warn!("upstream /model-catalog request failed: {error}");
-            return Vec::new();
-        }
-    };
-
-    let catalog = match response.json::<Catalog>().await {
-        Ok(catalog) => catalog,
-        Err(error) => {
-            warn!("upstream /model-catalog response could not be parsed: {error}");
-            return Vec::new();
-        }
-    };
-    catalog
-        .models
-        .iter()
-        .filter_map(|model| {
-            let id = model.get("id")?.as_str()?;
-            let label = model.get("label")?.as_str()?;
-            (!id.is_empty() && !label.is_empty()).then(|| id.to_owned())
-        })
-        .collect()
+    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
 }
 
 async fn forward_chat(
@@ -513,7 +480,17 @@ pub async fn chat_completions(
 }
 
 pub async fn models_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    list_models(&state, &headers).await
+    if let Err(resp) = check_auth(&state, &headers) {
+        return *resp;
+    }
+    let Some(key) = key::resolve_api_key() else {
+        return openai_error(
+            StatusCode::BAD_GATEWAY,
+            "no Mistral API key available; run `vibe --setup` first".to_string(),
+            "server_error",
+        );
+    };
+    forward_models(&state, &key).await
 }
 
 pub fn build_client(timeout: Duration) -> wreq::Client {
@@ -648,11 +625,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_catalog_request_matches_vibe_and_reads_model_ids() {
+    async fn model_list_preserves_upstream_status_headers_and_body() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = listener.local_addr().unwrap();
-        let client = build_client(Duration::from_secs(5));
-        let api_base = format!("http://{host}/v1");
+        let state = AppState {
+            client: build_client(Duration::from_secs(5)),
+            python_tls: None,
+            upstream_timeout: Duration::from_secs(5),
+            api_base: format!("http://{host}/v1"),
+            proxy_api_key: None,
+            vibe: VibeIdentity::load(),
+            sessions: Mutex::default(),
+        };
+        let body = r#"{"object":"list","data":[{"id":"upstream-model","max_context_length":128000,"capabilities":{"completion_chat":true}}]}"#;
         let capture = async {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
@@ -667,7 +652,7 @@ mod tests {
             assert_eq!(
                 head,
                 format!(
-                    "GET /v1/model-catalog?surface=vibe-code HTTP/1.1\r\n\
+                    "GET /v1/models HTTP/1.1\r\n\
                      Host: {host}\r\n\
                      Accept: */*\r\n\
                      Accept-Encoding: gzip, deflate, br, zstd\r\n\
@@ -676,23 +661,28 @@ mod tests {
                      Authorization: Bearer upstream-key\r\n\r\n"
                 )
             );
-            let body = r#"{"models":[{"id":"catalog-model","label":"Catalog Model"},{"id":"missing-label"}]}"#;
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 X-Request-Id: upstream-id\r\nConnection: close, x-hop-only\r\nX-Hop-Only: hidden\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(response.as_bytes()).await.unwrap();
         };
 
-        let (ids, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                catalog_ids(&client, &api_base, "upstream-key", None),
-                capture
-            )
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(forward_models(&state, "upstream-key"), capture)
         })
         .await
         .unwrap();
-        assert_eq!(ids, ["catalog-model"]);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()["x-request-id"], "upstream-id");
+        assert!(!response.headers().contains_key(header::CONNECTION));
+        assert!(!response.headers().contains_key("x-hop-only"));
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), body.as_bytes());
     }
 
     #[test]

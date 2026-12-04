@@ -32,11 +32,7 @@ use wreq::header::OrigHeaderMap;
 
 pub const HTTPX_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
 
-pub fn model_catalog_request(
-    client: &wreq::Client,
-    api_base: &str,
-    key: &str,
-) -> wreq::RequestBuilder {
+pub fn models_request(client: &wreq::Client, api_base: &str, key: &str) -> wreq::RequestBuilder {
     let mut header_order = OrigHeaderMap::new();
     for name in [
         "Host",
@@ -50,7 +46,7 @@ pub fn model_catalog_request(
     }
 
     client
-        .get(format!("{api_base}/model-catalog?surface=vibe-code"))
+        .get(format!("{api_base}/models"))
         .orig_headers(header_order)
         .timeout(Duration::from_secs(5))
         .gzip(true)
