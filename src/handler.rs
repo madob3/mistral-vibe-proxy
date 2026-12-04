@@ -1,4 +1,4 @@
-//! Transparent proxying to Mistral's OpenAI-compatible API.
+//! Chat completions and model listing for Mistral's OpenAI-compatible API.
 //!
 //! Upstream requests use the key Vibe stores and an allowlist of client
 //! headers. Model ids that match a Vibe alias in `$VIBE_HOME/config.toml`
@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
@@ -50,7 +50,7 @@ const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
 const SESSION_CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 pub struct AppState {
-    /// Shared client for model discovery and other non-chat requests.
+    /// Shared client for model catalogs.
     pub client: wreq::Client,
     pub upstream_timeout: Duration,
     /// Upstream base, e.g. `https://api.mistral.ai/v1` (no trailing slash).
@@ -153,14 +153,6 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Box<Response>
 
 pub async fn health() -> impl IntoResponse {
     (StatusCode::OK, "I'm alive!")
-}
-
-/// Local path -> upstream path. A `/v1` prefix is stripped so `/v1/models`,
-/// `/models`, `/v1/chat/completions` and `/chat/completions` all map onto the
-/// same upstream route under `api_base` (which already ends in `/v1`).
-fn upstream_path(path: &str) -> &str {
-    let p = path.trim_start_matches('/');
-    p.strip_prefix("v1/").unwrap_or(p)
 }
 
 /// Rewrite the `model` field of a chat/completions request body: Vibe aliases
@@ -334,12 +326,9 @@ fn cached_ids(state: &AppState) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The transparent forwarder for every other route.
-async fn forward(
+async fn forward_chat(
     state: &AppState,
-    method: Method,
-    path: String,
-    query: Option<String>,
+    query: Option<&str>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -354,16 +343,12 @@ async fn forward(
         );
     };
 
-    let route = upstream_path(&path);
-    let mut url = format!("{}/{}", state.api_base, route);
-    if let Some(q) = query.as_deref().filter(|q| !q.is_empty()) {
+    let mut url = format!("{}/chat/completions", state.api_base);
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
         url.push('?');
         url.push_str(q);
     }
 
-    // Model mapping and vibe metadata apply only to the completion endpoints.
-    // `route` has no leading slash (see `upstream_path`).
-    let is_chat_completions = route == "chat/completions";
     let parsed: Option<Value> = serde_json::from_slice::<Value>(&body)
         .ok()
         .filter(|v| v.is_object());
@@ -379,80 +364,56 @@ async fn forward(
 
     // Session affinity, shared by the x-affinity header and the body's
     // metadata.session_id, exactly like vibe routes one session's requests.
-    let downstream_key =
-        session_key(&headers, parsed.as_ref().filter(|_| is_chat_completions)).map(str::to_owned);
+    let downstream_key = session_key(&headers, parsed.as_ref()).map(str::to_owned);
     let affinity_value = downstream_key
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    let body: axum::body::Bytes = if route.ends_with("/completions") {
-        match parsed {
-            Some(mut v) => {
-                map_request_model(&state.models, &mut v);
-                if is_chat_completions {
-                    let user_count = v
-                        .get("messages")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter(|message| {
-                            message.get("role").and_then(Value::as_str) == Some("user")
-                        })
-                        .count();
-                    let (timestamp, default_call_type) = state
-                        .sessions
-                        .lock()
-                        .unwrap()
-                        .attribution(downstream_key.as_deref(), user_count);
-                    normalize::normalize_request(&mut v);
-                    let call_type = headers
-                        .get(CALL_TYPE_HEADER)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(default_call_type);
-                    let message_id = format!("rs-{timestamp:x}");
-                    if let Some(obj) = v.as_object_mut() {
-                        obj.insert(
-                            "metadata".to_string(),
-                            state
-                                .vibe
-                                .request_metadata(&affinity_value, call_type, &message_id),
-                        );
-                    }
-                    chat_body::encode(&mut v)
-                } else {
-                    serde_json::to_vec(&v)
-                }
-                .map(axum::body::Bytes::from)
-                .unwrap_or(body)
-            }
-            None => body,
-        }
+    let body = if let Some(mut v) = parsed {
+        map_request_model(&state.models, &mut v);
+        let user_count = v
+            .get("messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            .count();
+        let (timestamp, default_call_type) = state
+            .sessions
+            .lock()
+            .unwrap()
+            .attribution(downstream_key.as_deref(), user_count);
+        normalize::normalize_request(&mut v);
+        let call_type = headers
+            .get(CALL_TYPE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_call_type);
+        let message_id = format!("rs-{timestamp:x}");
+        v["metadata"] = state
+            .vibe
+            .request_metadata(&affinity_value, call_type, &message_id);
+        chat_body::encode(&mut v)
+            .map(axum::body::Bytes::from)
+            .unwrap_or(body)
     } else {
         body
     };
     info!(
-        "proxy request: {} /{}{} (model: {}, stream: {})",
-        method,
-        route,
+        "proxy request: POST /chat/completions{} (model: {}, stream: {})",
         if stream_requested { " [stream]" } else { "" },
         model.as_deref().unwrap_or("-"),
         stream_requested
     );
 
     // Vibe opens a new client for each completion, even with HTTP keep-alive.
-    let chat_client = is_chat_completions.then(|| build_client(state.upstream_timeout));
-    let client = chat_client.as_ref().unwrap_or(&state.client);
-    let request = client.request(method, &url).bearer_auth(&key);
+    let chat_client = build_client(state.upstream_timeout);
+    let request = chat_client.post(&url).bearer_auth(&key);
     let request = sanitize_request_headers(request, &headers)
         .header(AFFINITY_HEADER, &affinity_value)
         .header(header::USER_AGENT, state.vibe.user_agent());
-    let request = if is_chat_completions {
-        chat_request(request, &headers, stream_requested)
-    } else {
-        request
-    };
+    let request = chat_request(request, &headers, stream_requested);
 
     let upstream_resp = match request.body(body).send().await {
         Ok(r) => r,
@@ -524,71 +485,65 @@ async fn forward(
 
     // Chat completions get Mistral's chunk-array content rewritten to the
     // OpenAI-compatible shape (string content + reasoning_content) on the fly.
-    if is_chat_completions {
-        if !stream_requested {
-            // Buffer the JSON body and rewrite message.content.
-            if let Ok(body_bytes) = upstream_resp.bytes().await {
-                if let Ok(mut v) = serde_json::from_slice::<Value>(&body_bytes) {
-                    normalize::normalize_completion(&mut v);
-                    if let Ok(rewritten) = serde_json::to_vec(&v) {
-                        let mut resp2 = Response::builder().status(status);
-                        {
-                            let hm = resp2.headers_mut().unwrap();
-                            for (name, value) in upstream_headers.iter() {
-                                let lower = name.as_str().to_ascii_lowercase();
-                                if RESP_DROP_HEADERS.contains(&lower.as_str()) {
-                                    continue;
-                                }
-                                if let (Ok(n), Ok(val)) = (
-                                    HeaderName::from_bytes(name.as_str().as_bytes()),
-                                    HeaderValue::from_bytes(value.as_bytes()),
-                                ) {
-                                    hm.insert(n, val);
-                                }
+    if !stream_requested {
+        // Buffer the JSON body and rewrite message.content.
+        if let Ok(body_bytes) = upstream_resp.bytes().await {
+            if let Ok(mut v) = serde_json::from_slice::<Value>(&body_bytes) {
+                normalize::normalize_completion(&mut v);
+                if let Ok(rewritten) = serde_json::to_vec(&v) {
+                    let mut resp2 = Response::builder().status(status);
+                    {
+                        let hm = resp2.headers_mut().unwrap();
+                        for (name, value) in upstream_headers.iter() {
+                            let lower = name.as_str().to_ascii_lowercase();
+                            if RESP_DROP_HEADERS.contains(&lower.as_str()) {
+                                continue;
                             }
-                            hm.insert(header::CONTENT_LENGTH, HeaderValue::from(rewritten.len()));
+                            if let (Ok(n), Ok(val)) = (
+                                HeaderName::from_bytes(name.as_str().as_bytes()),
+                                HeaderValue::from_bytes(value.as_bytes()),
+                            ) {
+                                hm.insert(n, val);
+                            }
                         }
-                        return resp2.body(Body::from(rewritten)).unwrap();
+                        hm.insert(header::CONTENT_LENGTH, HeaderValue::from(rewritten.len()));
                     }
+                    return resp2.body(Body::from(rewritten)).unwrap();
                 }
-                // Unparseable: relay original bytes.
-                let mut resp2 = Response::builder().status(status);
-                {
-                    let hm = resp2.headers_mut().unwrap();
-                    for (name, value) in upstream_headers.iter() {
-                        let lower = name.as_str().to_ascii_lowercase();
-                        if RESP_DROP_HEADERS.contains(&lower.as_str()) {
-                            continue;
-                        }
-                        if let (Ok(n), Ok(val)) = (
-                            HeaderName::from_bytes(name.as_str().as_bytes()),
-                            HeaderValue::from_bytes(value.as_bytes()),
-                        ) {
-                            hm.insert(n, val);
-                        }
-                    }
-                }
-                return resp2.body(Body::from(body_bytes)).unwrap();
             }
-            return openai_error(
-                StatusCode::BAD_GATEWAY,
-                "Failed to read upstream response body".to_string(),
-                "server_error",
-            );
+            // Unparseable: relay original bytes.
+            let mut resp2 = Response::builder().status(status);
+            {
+                let hm = resp2.headers_mut().unwrap();
+                for (name, value) in upstream_headers.iter() {
+                    let lower = name.as_str().to_ascii_lowercase();
+                    if RESP_DROP_HEADERS.contains(&lower.as_str()) {
+                        continue;
+                    }
+                    if let (Ok(n), Ok(val)) = (
+                        HeaderName::from_bytes(name.as_str().as_bytes()),
+                        HeaderValue::from_bytes(value.as_bytes()),
+                    ) {
+                        hm.insert(n, val);
+                    }
+                }
+            }
+            return resp2.body(Body::from(body_bytes)).unwrap();
         }
-        // Keep the chat client alive until the response stream is dropped.
-        let stream = upstream_resp.bytes_stream().map(move |chunk| {
-            let _ = &chat_client;
-            chunk.map_err(std::io::Error::other)
-        });
-        let stream = normalize::SseNormalizer::new(stream);
-        return response.body(Body::from_stream(stream)).unwrap();
+        return openai_error(
+            StatusCode::BAD_GATEWAY,
+            "Failed to read upstream response body".to_string(),
+            "server_error",
+        );
     }
 
-    // Non-chat responses pass through untouched.
-    response
-        .body(Body::from_stream(upstream_resp.bytes_stream()))
-        .unwrap()
+    // Keep the chat client alive until the response stream is dropped.
+    let stream = upstream_resp.bytes_stream().map(move |chunk| {
+        let _ = &chat_client;
+        chunk.map_err(std::io::Error::other)
+    });
+    let stream = normalize::SseNormalizer::new(stream);
+    response.body(Body::from_stream(stream)).unwrap()
 }
 
 fn chat_request(
@@ -631,15 +586,11 @@ fn sanitize_request_headers(
     request.headers(allowed)
 }
 
-/// Axum extractor glue for forwarded routes.
-pub async fn proxy_any(
+pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
 ) -> Response {
     let (parts, body) = req.into_parts();
-    let path = parts.uri.path().to_string();
-    let query = parts.uri.query().map(str::to_string);
-    let headers = parts.headers.clone();
     let bytes = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(b) => b,
         Err(e) => {
@@ -650,7 +601,7 @@ pub async fn proxy_any(
             )
         }
     };
-    forward(&state, parts.method, path, query, headers, bytes).await
+    forward_chat(&state, parts.uri.query(), parts.headers, bytes).await
 }
 
 /// /v1/models with Vibe aliases merged in.

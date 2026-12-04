@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::routing::{any, get};
+use axum::routing::{get, post};
 use axum::Router;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -97,9 +97,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/health", get(handler::health))
         .route("/v1/models", get(handler::models_route))
         .route("/models", get(handler::models_route))
-        // Everything else is forwarded to the Mistral API,
-        // including POST /v1/chat/completions (streaming and tools).
-        .fallback(any(handler::proxy_any))
+        .route("/v1/chat/completions", post(handler::chat_completions))
+        .route("/chat/completions", post(handler::chat_completions))
         .with_state(state);
 
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
