@@ -55,8 +55,8 @@ pub fn normalize_request(body: &mut Value) {
     };
     for message in messages.iter_mut().filter_map(Value::as_object_mut) {
         let reasoning_fields = [
-            message.remove("reasoning_content"),
-            message.remove("reasoning"),
+            message.shift_remove("reasoning_content"),
+            message.shift_remove("reasoning"),
         ];
         if message.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;

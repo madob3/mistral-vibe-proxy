@@ -24,6 +24,7 @@ use serde_json::Value;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::chat_body;
 use crate::key;
 use crate::models::{ModelRegistry, DEFAULT_MODEL_NAME};
 use crate::normalize;
@@ -355,10 +356,12 @@ async fn forward(
                                 .request_metadata(&affinity_value, &call_type, &message_id),
                         );
                     }
+                    chat_body::encode(&mut v)
+                } else {
+                    serde_json::to_vec(&v)
                 }
-                serde_json::to_vec(&v)
-                    .map(axum::body::Bytes::from)
-                    .unwrap_or(body)
+                .map(axum::body::Bytes::from)
+                .unwrap_or(body)
             }
             None => body,
         }
