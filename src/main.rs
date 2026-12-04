@@ -70,6 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         ),
         discovery_cache: Mutex::new(None),
         client: build_client(timeout),
+        upstream_timeout: timeout,
         api_base,
         proxy_api_key,
         models: model_registry,

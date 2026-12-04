@@ -12,6 +12,7 @@ Written in Rust with axum and wreq.
   - a Vibe `metadata` block on `/v1/chat/completions` (`os`, `arch`, `os_version`, `version`, `session_id`, `call_type`, `call_source`, `host_kind`, `message_id`, `agent_entrypoint`, `agent_version`, `client_name`, `client_version`, `terminal_emulator`), mirroring `vibe/core/telemetry/build_metadata.py`
   - `Accept: text/event-stream` / `application/json` following the request's `stream` flag, like the mistralai SDK
   - `Accept-Encoding: gzip, deflate, br, zstd` and `Connection: keep-alive`, with Vibe's HTTP/1.1 header casing and order on chat requests
+  - Each upstream chat request uses a fresh HTTP client and connection pool, as Vibe does for each completion. The proxy sends `Connection: keep-alive` and then drops that pool when the response finishes or the stream is dropped. Model listing, discovery, and other non-chat requests share a separate pool.
   - `message_id` stays the same while the number of `user` messages in a session stays the same. A new count gets an `rs-<hex Unix nanoseconds>` ID and `main_call`; follow-ups use `secondary_call`. Override `call_type` with `x-vibe-call-type`.
   - a missing `model` defaults to `mistral-large-4-0` (vibe 3.2.0's active model)
   - a missing `temperature` defaults to `1.0` on `/v1/chat/completions`

@@ -50,7 +50,9 @@ const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
 const SESSION_CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 pub struct AppState {
+    /// Shared client for model discovery and other non-chat requests.
     pub client: wreq::Client,
+    pub upstream_timeout: Duration,
     /// Upstream base, e.g. `https://api.mistral.ai/v1` (no trailing slash).
     pub api_base: String,
     /// Optional key clients must present to the proxy itself.
@@ -420,7 +422,10 @@ async fn forward(
         stream_requested
     );
 
-    let request = state.client.request(method, &url).bearer_auth(&key);
+    // Vibe opens a new client for each completion, even with HTTP keep-alive.
+    let chat_client = is_chat_completions.then(|| build_client(state.upstream_timeout));
+    let client = chat_client.as_ref().unwrap_or(&state.client);
+    let request = client.request(method, &url).bearer_auth(&key);
     let request = sanitize_request_headers(request, &headers)
         .header(AFFINITY_HEADER, &affinity_value)
         .header(header::USER_AGENT, state.vibe.user_agent());
@@ -552,12 +557,12 @@ async fn forward(
                 "server_error",
             );
         }
-        // Streaming: rewrite SSE lines on the fly so the stream stays live.
-        let stream = normalize::SseNormalizer::new(
-            upstream_resp
-                .bytes_stream()
-                .map(|r| r.map_err(std::io::Error::other)),
-        );
+        // Keep the chat client alive until the response stream is dropped.
+        let stream = upstream_resp.bytes_stream().map(move |chunk| {
+            let _ = &chat_client;
+            chunk.map_err(std::io::Error::other)
+        });
+        let stream = normalize::SseNormalizer::new(stream);
         return response.body(Body::from_stream(stream)).unwrap();
     }
 
