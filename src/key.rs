@@ -34,10 +34,10 @@ static CACHE: Mutex<Cache> = Mutex::new(Cache {
 });
 
 pub fn vibe_home() -> std::path::PathBuf {
-    if let Ok(home) = std::env::var("VIBE_HOME") {
-        if !home.is_empty() {
-            return std::path::PathBuf::from(home);
-        }
+    if let Ok(home) = std::env::var("VIBE_HOME")
+        && !home.is_empty()
+    {
+        return std::path::PathBuf::from(home);
     }
     let user_home = std::env::var("HOME").unwrap_or_default();
     std::path::PathBuf::from(user_home).join(".vibe")
@@ -90,11 +90,7 @@ fn read_keyring(service: &str, account: &str) -> Option<String> {
         return None;
     }
     let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
-    }
+    if value.is_empty() { None } else { Some(value) }
 }
 
 /// The key from the keyring alone: the current service first, then the
@@ -114,10 +110,10 @@ fn keyring_key() -> Option<String> {
 pub fn resolve_api_key() -> Option<String> {
     {
         let cache = CACHE.lock().unwrap();
-        if let Some(at) = cache.at {
-            if at.elapsed() < CACHE_TTL {
-                return cache.value.clone().flatten();
-            }
+        if let Some(at) = cache.at
+            && at.elapsed() < CACHE_TTL
+        {
+            return cache.value.clone().flatten();
         }
     }
 
@@ -126,19 +122,15 @@ pub fn resolve_api_key() -> Option<String> {
         .ok()
         .and_then(|v| {
             let v = v.trim().to_string();
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
+            if v.is_empty() { None } else { Some(v) }
         })
         .or_else(|| {
             let env_path = vibe_home().join(".env");
-            if env_path.is_file() {
-                if let Some(k) = read_dotenv_key(&env_path, API_KEY_ENV) {
-                    source = "$VIBE_HOME/.env";
-                    return Some(k);
-                }
+            if env_path.is_file()
+                && let Some(k) = read_dotenv_key(&env_path, API_KEY_ENV)
+            {
+                source = "$VIBE_HOME/.env";
+                return Some(k);
             }
             None
         })

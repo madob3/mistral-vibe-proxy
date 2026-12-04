@@ -11,7 +11,7 @@
 
 use axum::http::StatusCode;
 use axum::response::Response;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Mistral's overflow error pattern
 const MISTRAL_OVERFLOW_PATTERN: &str = "prompt";

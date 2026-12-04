@@ -14,11 +14,11 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use futures_util::StreamExt;
 use lru::LruCache;
 use serde_json::Value;
@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::chat_body;
 use crate::key;
-use crate::models::{ModelRegistry, DEFAULT_MODEL_NAME};
+use crate::models::{DEFAULT_MODEL_NAME, ModelRegistry};
 use crate::normalize;
 use crate::overflow::rewrite_overflow_response;
 use crate::python_tls::PythonTls;
@@ -286,10 +286,10 @@ async fn discovered_ids(state: &AppState) -> Vec<String> {
     };
     {
         let cache = state.discovery_cache.lock().unwrap();
-        if let Some((at, ids)) = cache.as_ref() {
-            if at.elapsed() < DISCOVERY_TTL {
-                return ids.clone();
-            }
+        if let Some((at, ids)) = cache.as_ref()
+            && at.elapsed() < DISCOVERY_TTL
+        {
+            return ids.clone();
         }
     }
     match state.client.get(url).send().await {
@@ -613,7 +613,7 @@ pub async fn chat_completions(
                 StatusCode::BAD_REQUEST,
                 format!("failed to read request body: {e}"),
                 "invalid_request_error",
-            )
+            );
         }
     };
     forward_chat(&state, parts.uri.query(), parts.headers, bytes).await
@@ -838,9 +838,11 @@ mod tests {
         assert_eq!(upstream.len(), 4);
         assert_eq!(upstream[header::AUTHORIZATION], "Bearer upstream-key");
         assert_eq!(upstream[header::CONTENT_TYPE], "application/json");
-        assert!(upstream
-            .get_all(header::CONTENT_ENCODING)
-            .iter()
-            .eq(["gzip", "br"]));
+        assert!(
+            upstream
+                .get_all(header::CONTENT_ENCODING)
+                .iter()
+                .eq(["gzip", "br"])
+        );
     }
 }

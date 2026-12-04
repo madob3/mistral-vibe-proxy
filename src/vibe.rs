@@ -187,11 +187,7 @@ fn detect_os_version() -> Option<String> {
                 .output()
                 .ok()?;
             let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
+            if v.is_empty() { None } else { Some(v) }
         }
         _ => None,
     }

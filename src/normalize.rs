@@ -14,7 +14,7 @@
 //! DeepSeek convention the AI SDK maps to reasoning parts), `text` becomes
 //! the plain string `content`. Everything else passes through untouched.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use std::task::Poll;
 

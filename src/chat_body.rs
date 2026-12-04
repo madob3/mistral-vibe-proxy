@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
 use serde::Serialize;
-use serde_json::{ser::Formatter, Map, Serializer, Value};
+use serde_json::{Map, Serializer, Value, ser::Formatter};
 
 // Vibe 3.2.0's mistralai 3.5.0 field order, plus fields documented by Mistral.
 // The proxy consumes prompt_cache_key for session affinity before encoding.

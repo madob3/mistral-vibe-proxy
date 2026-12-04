@@ -11,12 +11,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::routing::{get, post};
 use axum::Router;
+use axum::routing::{get, post};
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::handler::{build_client, AppState};
+use crate::handler::{AppState, build_client};
 use crate::models::ModelRegistry;
 use crate::python_tls::PythonTls;
 use crate::vibe::VibeIdentity;
