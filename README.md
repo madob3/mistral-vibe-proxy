@@ -16,6 +16,7 @@ Written in Rust with axum and wreq.
   - `message_id` stays the same while the number of `user` messages in a session stays the same. A new count gets an `rs-<hex Unix nanoseconds>` ID and `main_call`; follow-ups use `secondary_call`. Override `call_type` with `x-vibe-call-type`.
   - a missing `model` defaults to `mistral-large-4-0` (vibe 3.2.0's active model)
   - a missing `temperature` defaults to `1.0` on `/v1/chat/completions`
+  - a missing `reasoning_effort` defaults to `"high"` on `/v1/chat/completions`
 - **Request header allowlist**. The proxy copies only `Content-Type` and `Content-Encoding` from client requests. It sets upstream authentication from Vibe's key and applies the affinity and request metadata rules above.
 - **Key resolution, mirroring `vibe` itself** (env wins, re-read every 60 s):
   1. `MISTRAL_API_KEY` in the proxy's environment

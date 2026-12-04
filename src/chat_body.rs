@@ -42,6 +42,9 @@ pub fn encode(body: &mut Value) -> serde_json::Result<Vec<u8>> {
         object
             .entry("temperature")
             .or_insert_with(|| Value::from(1.0));
+        object
+            .entry("reasoning_effort")
+            .or_insert_with(|| Value::from("high"));
     }
     order_fields(body, REQUEST_FIELDS);
     for message in array_field(body, "messages") {
@@ -243,12 +246,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_body_defaults_missing_temperature() {
+    fn chat_body_defaults_missing_temperature_and_reasoning_effort() {
         let mut body = serde_json::json!({"messages": [], "stream": true});
 
         assert_eq!(
             encode(&mut body).unwrap(),
-            br#"{"messages":[],"temperature":1.0,"stream":true}"#,
+            br#"{"messages":[],"temperature":1.0,"stream":true,"reasoning_effort":"high"}"#,
+        );
+    }
+
+    #[test]
+    fn chat_body_preserves_explicit_null_reasoning_effort() {
+        let mut body = serde_json::json!({"messages": [], "reasoning_effort": null});
+
+        assert_eq!(
+            encode(&mut body).unwrap(),
+            br#"{"messages":[],"temperature":1.0,"reasoning_effort":null}"#,
         );
     }
 
@@ -261,7 +274,8 @@ mod tests {
                 "model":"test-model",
                 "tools":[{"type":"function","function":{"description":"été","parameters":{"z":{},"é":{}},"name":"f"}}],
                 "metadata":{"z":"été","a":"ok"},
-                "temperature":0.0
+                "temperature":0.0,
+                "reasoning_effort":"low"
             }"#,
         )
         .unwrap();
@@ -270,7 +284,7 @@ mod tests {
 
         assert_eq!(
             bytes,
-            br#"{"model":"test-model","messages":[{"content":"h\u00e9llo \ud83d\ude00 \\u00e9\u007f","role":"user"}],"temperature":0.0,"stream":false,"metadata":{"z":"\u00e9t\u00e9","a":"ok"},"tools":[{"function":{"name":"f","parameters":{"z":{},"\u00e9":{}},"description":"\u00e9t\u00e9"},"type":"function"}]}"#,
+            br#"{"model":"test-model","messages":[{"content":"h\u00e9llo \ud83d\ude00 \\u00e9\u007f","role":"user"}],"temperature":0.0,"stream":false,"metadata":{"z":"\u00e9t\u00e9","a":"ok"},"tools":[{"function":{"name":"f","parameters":{"z":{},"\u00e9":{}},"description":"\u00e9t\u00e9"},"type":"function"}],"reasoning_effort":"low"}"#,
         );
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), original);
     }
