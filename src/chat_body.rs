@@ -3,7 +3,8 @@ use std::io::{self, Write};
 use serde::Serialize;
 use serde_json::{ser::Formatter, Map, Serializer, Value};
 
-// ChatCompletionRequest field order in mistralai 3.5.0, pinned by Vibe 3.2.0.
+// Vibe 3.2.0's mistralai 3.5.0 field order, plus fields documented by Mistral.
+// The proxy consumes prompt_cache_key for session affinity before encoding.
 const REQUEST_FIELDS: &[&str] = &[
     "model",
     "messages",
@@ -32,13 +33,14 @@ const REQUEST_FIELDS: &[&str] = &[
     "reasoning_effort",
     "prompt_mode",
     "guardrails",
-    "prompt_cache_key",
     "service_tier",
     "safe_prompt",
+    "watermarking",
 ];
 
 pub fn encode(body: &mut Value) -> serde_json::Result<Vec<u8>> {
     if let Some(object) = body.as_object_mut() {
+        object.retain(|key, _| REQUEST_FIELDS.contains(&key.as_str()));
         object
             .entry("temperature")
             .or_insert_with(|| Value::from(1.0));
@@ -262,6 +264,23 @@ mod tests {
         assert_eq!(
             encode(&mut body).unwrap(),
             br#"{"messages":[],"temperature":1.0,"reasoning_effort":null}"#,
+        );
+    }
+
+    #[test]
+    fn chat_body_forwards_only_allowlisted_top_level_fields() {
+        let mut body = serde_json::json!({
+            "messages": [],
+            "prompt_cache_key": "session",
+            "stream_options": {"include_usage": true},
+            "unknown_extension": true,
+            "random_seed": 42,
+            "watermarking": false,
+        });
+
+        assert_eq!(
+            encode(&mut body).unwrap(),
+            br#"{"messages":[],"temperature":1.0,"random_seed":42,"reasoning_effort":"high","watermarking":false}"#,
         );
     }
 

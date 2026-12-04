@@ -108,13 +108,13 @@ impl Sessions {
     }
 }
 
-fn session_key<'a>(headers: &'a HeaderMap, chat: Option<&'a Value>) -> Option<&'a str> {
+fn session_key<'a>(headers: &'a HeaderMap, chat: &'a Value) -> Option<&'a str> {
     [AFFINITY_HEADER, SESSION_ID_HEADER]
         .into_iter()
         .filter_map(|name| headers.get(name)?.to_str().ok())
         .find(|value| !value.trim().is_empty())
         .or_else(|| {
-            let key = chat?.get("prompt_cache_key")?.as_str()?;
+            let key = chat.get("prompt_cache_key")?.as_str()?;
             (!key.trim().is_empty() && HeaderValue::from_str(key).is_ok()).then_some(key)
         })
 }
@@ -347,6 +347,16 @@ async fn forward_chat(
     if let Err(resp) = check_auth(state, &headers) {
         return *resp;
     }
+    let mut body = match serde_json::from_slice::<Value>(&body) {
+        Ok(body) if body.is_object() => body,
+        _ => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "Chat request body must be a valid JSON object".to_string(),
+                "invalid_request_error",
+            );
+        }
+    };
     let Some(key) = key::resolve_api_key() else {
         return openai_error(
             StatusCode::BAD_GATEWAY,
@@ -361,56 +371,49 @@ async fn forward_chat(
         url.push_str(q);
     }
 
-    let parsed: Option<Value> = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .filter(|v| v.is_object());
-    let (model, stream_requested) = parsed
-        .as_ref()
-        .map(|v| {
-            (
-                v.get("model").and_then(|m| m.as_str()).map(str::to_string),
-                v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
-            )
-        })
-        .unwrap_or((None, false));
-
     // Session affinity, shared by the x-affinity header and the body's
     // metadata.session_id, exactly like vibe routes one session's requests.
-    let downstream_key = session_key(&headers, parsed.as_ref()).map(str::to_owned);
+    let downstream_key = session_key(&headers, &body);
     let affinity_value = downstream_key
-        .clone()
+        .map(str::to_owned)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let user_count = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+        .count();
+    let (timestamp, default_call_type) = state
+        .sessions
+        .lock()
+        .unwrap()
+        .attribution(downstream_key, user_count);
+    let call_type = headers
+        .get(CALL_TYPE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_call_type);
+    let message_id = format!("rs-{timestamp:x}");
 
-    let body = if let Some(mut v) = parsed {
-        map_request_model(&state.models, &mut v);
-        let user_count = v
-            .get("messages")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
-            .count();
-        let (timestamp, default_call_type) = state
-            .sessions
-            .lock()
-            .unwrap()
-            .attribution(downstream_key.as_deref(), user_count);
-        normalize::normalize_request(&mut v);
-        let call_type = headers
-            .get(CALL_TYPE_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(default_call_type);
-        let message_id = format!("rs-{timestamp:x}");
-        v["metadata"] = state
-            .vibe
-            .request_metadata(&affinity_value, call_type, &message_id);
-        chat_body::encode(&mut v)
-            .map(axum::body::Bytes::from)
-            .unwrap_or(body)
-    } else {
-        body
+    let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
+    let stream_requested = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    map_request_model(&state.models, &mut body);
+    normalize::normalize_request(&mut body);
+    body["metadata"] = state
+        .vibe
+        .request_metadata(&affinity_value, call_type, &message_id);
+    let body = match chat_body::encode(&mut body) {
+        Ok(body) => body,
+        Err(error) => {
+            warn!("failed to encode chat request: {error}");
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to encode chat request body".to_string(),
+                "server_error",
+            );
+        }
     };
     info!(
         "proxy request: POST /chat/completions{} (model: {}, stream: {})",
@@ -654,17 +657,17 @@ mod tests {
         let mut headers = HeaderMap::new();
         let key = "codex-session-42";
         let body = serde_json::json!({"prompt_cache_key": key});
-        assert_eq!(session_key(&headers, Some(&body)), Some(key));
-        assert_eq!(session_key(&headers, None), None);
+        assert_eq!(session_key(&headers, &body), Some(key));
+        assert_eq!(session_key(&headers, &serde_json::json!({})), None);
         for invalid in ["", " ", "invalid\nkey"] {
             let body = serde_json::json!({"prompt_cache_key": invalid});
-            assert_eq!(session_key(&headers, Some(&body)), None);
+            assert_eq!(session_key(&headers, &body), None);
         }
 
         headers.insert(SESSION_ID_HEADER, HeaderValue::from_static("opencode"));
-        assert_eq!(session_key(&headers, Some(&body)), Some("opencode"));
+        assert_eq!(session_key(&headers, &body), Some("opencode"));
         headers.insert(AFFINITY_HEADER, HeaderValue::from_static("affinity"));
-        assert_eq!(session_key(&headers, Some(&body)), Some("affinity"));
+        assert_eq!(session_key(&headers, &body), Some("affinity"));
     }
 
     #[test]
