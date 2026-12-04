@@ -15,7 +15,7 @@
 //!   `agent_entrypoint`, `agent_version`, `client_name`, `client_version`,
 //!   `os`, `arch`, `os_version`, `version`, `terminal_emulator`, `session_id`,
 //!   `call_type`, `call_source` ("vibe_code"), `host_kind` ("local"),
-//!   `message_id` ("user-turn-<hex>-<n>").
+//!   `message_id` ("rs-<hex Unix nanoseconds>" for interactive prompts).
 //! - `Accept: text/event-stream` when streaming, `application/json` otherwise
 //!   (set by the mistralai SDK from the `stream` flag).
 //! - httpx's `Accept-Encoding` and `Connection` defaults, with the SDK's
@@ -123,11 +123,6 @@ impl VibeIdentity {
     }
 }
 
-/// A `message_id` in vibe's `user-turn-<hex>-<n>` shape.
-pub fn user_turn_message_id() -> String {
-    format!("user-turn-{}-1", uuid::Uuid::new_v4().simple())
-}
-
 fn env_or(name: &str, default: &str) -> String {
     std::env::var(name)
         .ok()
@@ -216,7 +211,7 @@ mod tests {
             arch: "x86_64".into(),
             os_version: Some("13".into()),
         };
-        let m = id.request_metadata("sess-1", "main_call", "user-turn-abc-1");
+        let m = id.request_metadata("sess-1", "main_call", "rs-abc");
         assert_eq!(m["agent_entrypoint"], "cli");
         assert_eq!(m["client_name"], "vibe_rs");
         assert_eq!(m["os"], "linux");
@@ -227,7 +222,7 @@ mod tests {
         assert_eq!(m["call_type"], "main_call");
         assert_eq!(m["call_source"], "vibe_code");
         assert_eq!(m["host_kind"], "local");
-        assert_eq!(m["message_id"], "user-turn-abc-1");
+        assert_eq!(m["message_id"], "rs-abc");
     }
 
     #[test]
@@ -243,13 +238,5 @@ mod tests {
         };
         let m = id.request_metadata("s", "main_call", "m");
         assert!(m.get("os_version").is_none());
-    }
-
-    #[test]
-    fn message_id_shape() {
-        let id = user_turn_message_id();
-        assert!(id.starts_with("user-turn-"));
-        assert!(id.ends_with("-1"));
-        assert_eq!(id.len(), "user-turn-".len() + 32 + 2);
     }
 }

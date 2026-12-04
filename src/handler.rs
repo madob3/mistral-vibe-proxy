@@ -9,10 +9,10 @@
 //! - Forwards x-affinity header (or uses a generated session ID) for Mistral's prompt cache
 //! - Rewrites Mistral's context overflow errors to OpenCode-compatible format
 
-use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::State;
@@ -20,6 +20,7 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode}
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
+use lru::LruCache;
 use serde_json::Value;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -46,6 +47,8 @@ const SESSION_ID_HEADER: &str = "x-opencode-session-id";
 /// Per-request override of vibe's call attribution (`x-vibe-call-type`).
 const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
 
+const SESSION_CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
+
 pub struct AppState {
     pub client: wreq::Client,
     /// Upstream base, e.g. `https://api.mistral.ai/v1` (no trailing slash).
@@ -60,9 +63,56 @@ pub struct AppState {
     pub discovery_cache: Mutex<Option<(std::time::Instant, Vec<String>)>>,
     /// The vibe fingerprint stamped onto forwarded requests.
     pub vibe: VibeIdentity,
-    /// Chat-completion request count per affinity id, for vibe's
-    /// `main_call` / `secondary_call` attribution.
-    pub call_counters: Mutex<HashMap<String, u32>>,
+    pub sessions: Mutex<Sessions>,
+}
+
+pub struct Sessions(LruCache<String, Turn>);
+
+struct Turn {
+    user_count: usize,
+    timestamp: u128,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self(LruCache::new(SESSION_CAPACITY))
+    }
+}
+
+impl Sessions {
+    fn attribution(&mut self, key: Option<&str>, user_count: usize) -> (u128, &'static str) {
+        let previous = key.and_then(|key| self.0.get(key));
+        if let Some(turn) = previous.filter(|turn| turn.user_count == user_count) {
+            return (turn.timestamp, "secondary_call");
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let timestamp = previous.map_or(nanos, |turn| nanos.max(turn.timestamp + 1));
+        if let Some(key) = key {
+            self.0.put(
+                key.to_owned(),
+                Turn {
+                    user_count,
+                    timestamp,
+                },
+            );
+        }
+        (timestamp, "main_call")
+    }
+}
+
+fn session_key<'a>(headers: &'a HeaderMap, chat: Option<&'a Value>) -> Option<&'a str> {
+    [AFFINITY_HEADER, SESSION_ID_HEADER]
+        .into_iter()
+        .filter_map(|name| headers.get(name)?.to_str().ok())
+        .find(|value| !value.trim().is_empty())
+        .or_else(|| {
+            let key = chat?.get("prompt_cache_key")?.as_str()?;
+            (!key.trim().is_empty() && HeaderValue::from_str(key).is_ok()).then_some(key)
+        })
 }
 
 fn openai_error(status: StatusCode, message: String, err_type: &str) -> Response {
@@ -308,11 +358,10 @@ async fn forward(
 
     // Session affinity, shared by the x-affinity header and the body's
     // metadata.session_id, exactly like vibe routes one session's requests.
-    let affinity_value = headers
-        .get(AFFINITY_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| headers.get(SESSION_ID_HEADER).and_then(|v| v.to_str().ok()))
-        .map(|s| s.to_string())
+    let downstream_key =
+        session_key(&headers, parsed.as_ref().filter(|_| is_chat_completions)).map(str::to_owned);
+    let affinity_value = downstream_key
+        .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let body: axum::body::Bytes = if route.ends_with("/completions") {
@@ -320,40 +369,34 @@ async fn forward(
             Some(mut v) => {
                 map_request_model(&state.models, &mut v);
                 if is_chat_completions {
+                    let user_count = v
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter(|message| {
+                            message.get("role").and_then(Value::as_str) == Some("user")
+                        })
+                        .count();
+                    let (timestamp, default_call_type) = state
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .attribution(downstream_key.as_deref(), user_count);
                     normalize::normalize_request(&mut v);
-                    let call_type = match headers
+                    let call_type = headers
                         .get(CALL_TYPE_HEADER)
                         .and_then(|v| v.to_str().ok())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                    {
-                        Some(t) => t.to_string(),
-                        None => {
-                            // First LLM call of a session is main_call,
-                            // every follow-up secondary_call (vibe marks the
-                            // first call of each user turn; the proxy cannot
-                            // see turn boundaries, so it counts requests).
-                            let mut counters = state.call_counters.lock().unwrap();
-                            if counters.len() > 10_000 {
-                                counters.clear();
-                            }
-                            let n = counters.entry(affinity_value.clone()).or_insert(0);
-                            *n += 1;
-                            if *n == 1 {
-                                "main_call"
-                            } else {
-                                "secondary_call"
-                            }
-                            .to_string()
-                        }
-                    };
-                    let message_id = vibe::user_turn_message_id();
+                        .unwrap_or(default_call_type);
+                    let message_id = format!("rs-{timestamp:x}");
                     if let Some(obj) = v.as_object_mut() {
                         obj.insert(
                             "metadata".to_string(),
                             state
                                 .vibe
-                                .request_metadata(&affinity_value, &call_type, &message_id),
+                                .request_metadata(&affinity_value, call_type, &message_id),
                         );
                     }
                     chat_body::encode(&mut v)
@@ -614,6 +657,40 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn chat_session_key_falls_back_to_prompt_cache_key() {
+        let mut headers = HeaderMap::new();
+        let key = "codex-session-42";
+        let body = serde_json::json!({"prompt_cache_key": key});
+        assert_eq!(session_key(&headers, Some(&body)), Some(key));
+        assert_eq!(session_key(&headers, None), None);
+        for invalid in ["", " ", "invalid\nkey"] {
+            let body = serde_json::json!({"prompt_cache_key": invalid});
+            assert_eq!(session_key(&headers, Some(&body)), None);
+        }
+
+        headers.insert(SESSION_ID_HEADER, HeaderValue::from_static("opencode"));
+        assert_eq!(session_key(&headers, Some(&body)), Some("opencode"));
+        headers.insert(AFFINITY_HEADER, HeaderValue::from_static("affinity"));
+        assert_eq!(session_key(&headers, Some(&body)), Some("affinity"));
+    }
+
+    #[test]
+    fn session_reuses_the_id_until_the_user_count_changes() {
+        let mut sessions = Sessions::default();
+        let key = Some("session");
+        let (first, call_type) = sessions.attribution(key, 1);
+        assert_eq!(call_type, "main_call");
+        assert_eq!(sessions.attribution(key, 1), (first, "secondary_call"));
+
+        let (second, call_type) = sessions.attribution(key, 2);
+        assert!(second > first);
+        assert_eq!(call_type, "main_call");
+        let (after_rewind, call_type) = sessions.attribution(key, 1);
+        assert!(after_rewind > second);
+        assert_eq!(call_type, "main_call");
+    }
 
     #[tokio::test]
     async fn chat_request_matches_vibe_http1_headers() {

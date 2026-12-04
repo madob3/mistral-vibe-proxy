@@ -6,7 +6,6 @@ mod normalize;
 mod overflow;
 mod vibe;
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -75,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         proxy_api_key,
         models: model_registry,
         vibe: vibe_identity,
-        call_counters: Mutex::new(HashMap::new()),
+        sessions: Mutex::default(),
     });
 
     info!(

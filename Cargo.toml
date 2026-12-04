@@ -17,3 +17,4 @@ wreq = { version = "0.16.5", features = ["stream", "json", "gzip", "deflate", "b
 futures-util = "0.3"
 http-body-util = "0.1"
 uuid = { version = "1.0", features = ["v4"] }
+lru = "0.19.2"

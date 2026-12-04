@@ -12,7 +12,7 @@ Written in Rust with axum and wreq.
   - a Vibe `metadata` block on `/v1/chat/completions` (`os`, `arch`, `os_version`, `version`, `session_id`, `call_type`, `call_source`, `host_kind`, `message_id`, `agent_entrypoint`, `agent_version`, `client_name`, `client_version`, `terminal_emulator`), mirroring `vibe/core/telemetry/build_metadata.py`
   - `Accept: text/event-stream` / `application/json` following the request's `stream` flag, like the mistralai SDK
   - `Accept-Encoding: gzip, deflate, br, zstd` and `Connection: keep-alive`, with Vibe's HTTP/1.1 header casing and order on chat requests
-  - `call_type` is `main_call` on a session's first completion and `secondary_call` afterwards; override with `x-vibe-call-type`
+  - `message_id` stays the same while the number of `user` messages in a session stays the same. A new count gets an `rs-<hex Unix nanoseconds>` ID and `main_call`; follow-ups use `secondary_call`. Override `call_type` with `x-vibe-call-type`.
   - a missing `model` defaults to `mistral-large-4-0` (vibe 3.2.0's active model)
   - a missing `temperature` defaults to `1.0` on `/v1/chat/completions`
 - **Request header allowlist**. The proxy copies only `Content-Type` and `Content-Encoding` from client requests. It sets upstream authentication from Vibe's key and applies the affinity and request metadata rules above.
@@ -23,7 +23,7 @@ Written in Rust with axum and wreq.
 - **Transparent forwarding** of every route to the upstream API — method, path, query and JSON body pass through verbatim; responses, including SSE streams, are relayed byte-for-byte.
 - **Model alias mapping**: `model` ids matching Vibe's built-in aliases or `[[models]]` entries in `$VIBE_HOME/config.toml` are rewritten to the provider model name; unknown ids pass through untouched.
 - **`/v1/models`** merges Vibe's aliases into the upstream listing and always returns the OpenAI `{"object":"list","data":[...]}` shape.
-- **`x-affinity`**: requests carry an affinity id (taken from the client's `x-affinity` / `x-opencode-session-id` header, or generated) so related requests reuse upstream prompt caching. The same id is `metadata.session_id` in the vibe fingerprint.
+- **`x-affinity`**: the proxy uses the first available session key from `x-affinity`, `x-opencode-session-id`, or a nonblank `prompt_cache_key` string in the chat request body that can be sent as a header value. It uses the same key for upstream affinity and `metadata.session_id`, and remembers the latest turn for up to 10,000 sessions. Requests without a session key get a fresh affinity ID.
 - **Context-overflow rewriting**: upstream `400` responses of the form `Prompt N > M maximum context length` are rewritten into the common `context_length_exceeded` form, so clients (e.g. OpenCode) recognize them and can compact + retry.
 
 ## Why mimic Vibe? (API pricing update)
