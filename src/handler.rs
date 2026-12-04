@@ -1,4 +1,4 @@
-//! Chat completions and model listing for Mistral's OpenAI-compatible API.
+//! Chat completions for Mistral's OpenAI-compatible API.
 //!
 //! Upstream requests use the key Vibe stores and an allowlist of client headers.
 //!
@@ -50,7 +50,7 @@ const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
 const SESSION_CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 pub struct AppState {
-    /// Shared client for model listing and native HTTPS.
+    /// Shared client for upstream requests.
     pub client: wreq::Client,
     pub python_tls: Option<PythonTls>,
     pub upstream_timeout: Duration,
@@ -112,7 +112,7 @@ fn session_key<'a>(headers: &'a HeaderMap, chat: &'a Value) -> Option<&'a str> {
         })
 }
 
-fn openai_error(status: StatusCode, message: String, err_type: &str) -> Response {
+pub(crate) fn openai_error(status: StatusCode, message: String, err_type: &str) -> Response {
     (
         status,
         Json(serde_json::json!({
@@ -122,7 +122,7 @@ fn openai_error(status: StatusCode, message: String, err_type: &str) -> Response
         .into_response()
 }
 
-fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Box<Response>> {
+pub(crate) fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Box<Response>> {
     let Some(expected) = state.proxy_api_key.as_deref() else {
         return Ok(());
     };
@@ -148,52 +148,6 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Box<Response>
 
 pub async fn health() -> impl IntoResponse {
     (StatusCode::OK, "I'm alive!")
-}
-
-async fn forward_models(state: &AppState, key: &str) -> Response {
-    let request = vibe::models_request(&state.client, &state.api_base, key);
-    let upstream = match PythonTls::send(state.python_tls.as_ref(), request).await {
-        Ok(response) => response,
-        Err(error) => {
-            warn!("upstream /models request failed: {error}");
-            return openai_error(
-                StatusCode::BAD_GATEWAY,
-                "Mistral model list request failed".to_string(),
-                "server_error",
-            );
-        }
-    };
-
-    let status = upstream.status();
-    let mut headers = upstream.headers().clone();
-    let connection_headers: Vec<HeaderName> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|name| name.trim().parse().ok())
-        .collect();
-    for name in connection_headers {
-        headers.remove(name);
-    }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
-    }
-
-    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
-    *response.status_mut() = status;
-    *response.headers_mut() = headers;
-    response
 }
 
 async fn forward_chat(
@@ -479,20 +433,6 @@ pub async fn chat_completions(
     forward_chat(&state, parts.uri.query(), parts.headers, bytes).await
 }
 
-pub async fn models_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return *resp;
-    }
-    let Some(key) = key::resolve_api_key() else {
-        return openai_error(
-            StatusCode::BAD_GATEWAY,
-            "no Mistral API key available; run `vibe --setup` first".to_string(),
-            "server_error",
-        );
-    };
-    forward_models(&state, &key).await
-}
-
 pub fn build_client(timeout: Duration) -> wreq::Client {
     client_builder(timeout)
         .redirect(wreq::redirect::Policy::limited(10))
@@ -622,67 +562,6 @@ mod tests {
                 )
             );
         }
-    }
-
-    #[tokio::test]
-    async fn model_list_preserves_upstream_status_headers_and_body() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let host = listener.local_addr().unwrap();
-        let state = AppState {
-            client: build_client(Duration::from_secs(5)),
-            python_tls: None,
-            upstream_timeout: Duration::from_secs(5),
-            api_base: format!("http://{host}/v1"),
-            proxy_api_key: None,
-            vibe: VibeIdentity::load(),
-            sessions: Mutex::default(),
-        };
-        let body = r#"{"object":"list","data":[{"id":"upstream-model","max_context_length":128000,"capabilities":{"completion_chat":true}}]}"#;
-        let capture = async {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = BufReader::new(socket);
-            let mut head = String::new();
-            loop {
-                let next = head.len();
-                assert_ne!(socket.read_line(&mut head).await.unwrap(), 0);
-                if &head[next..] == "\r\n" {
-                    break;
-                }
-            }
-            assert_eq!(
-                head,
-                format!(
-                    "GET /v1/models HTTP/1.1\r\n\
-                     Host: {host}\r\n\
-                     Accept: */*\r\n\
-                     Accept-Encoding: gzip, deflate, br, zstd\r\n\
-                     Connection: keep-alive\r\n\
-                     User-Agent: python-httpx2/2.16.0\r\n\
-                     Authorization: Bearer upstream-key\r\n\r\n"
-                )
-            );
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-                 X-Request-Id: upstream-id\r\nConnection: close, x-hop-only\r\nX-Hop-Only: hidden\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-        };
-
-        let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(forward_models(&state, "upstream-key"), capture)
-        })
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
-        assert_eq!(response.headers()["x-request-id"], "upstream-id");
-        assert!(!response.headers().contains_key(header::CONNECTION));
-        assert!(!response.headers().contains_key("x-hop-only"));
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        assert_eq!(bytes.as_ref(), body.as_bytes());
     }
 
     #[test]

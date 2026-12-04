@@ -1,6 +1,7 @@
 mod chat_body;
 mod handler;
 mod key;
+mod model;
 mod normalize;
 mod overflow;
 mod python_tls;
@@ -83,8 +84,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/", get(handler::health))
         .route("/healthz", get(handler::health))
         .route("/health", get(handler::health))
-        .route("/v1/models", get(handler::models_route))
-        .route("/models", get(handler::models_route))
+        .route("/v1/models", get(model::models_route))
+        .route("/models", get(model::models_route))
         .route("/v1/chat/completions", post(handler::chat_completions))
         .route("/chat/completions", post(handler::chat_completions))
         .with_state(state);

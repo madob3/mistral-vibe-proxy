@@ -23,7 +23,7 @@ pub struct PythonTls {
     child: Mutex<Child>,
     origin: Origin,
     address: SocketAddrV4,
-    catalog_client: wreq::Client,
+    get_client: wreq::Client,
     chat_timeout: Duration,
 }
 
@@ -57,7 +57,7 @@ impl PythonTls {
                         child: Mutex::new(child),
                         origin: url.origin(),
                         address,
-                        catalog_client: client_builder(chat_timeout).no_proxy().build().ok()?,
+                        get_client: client_builder(chat_timeout).no_proxy().build().ok()?,
                         chat_timeout,
                     });
                 }
@@ -89,10 +89,10 @@ impl PythonTls {
             .build_split();
         let mut request = request?;
         let mut url = Url::parse(&request.uri().to_string())?;
-        let is_catalog = request.method() == Method::GET;
+        let is_get = request.method() == Method::GET;
         let chat_client;
-        let (relay_client, request_timeout) = if is_catalog {
-            (&relay.catalog_client, Duration::from_secs(5))
+        let (relay_client, request_timeout) = if is_get {
+            (&relay.get_client, Duration::from_secs(5))
         } else {
             // Vibe creates a fresh HTTP client for each completion.
             chat_client = client_builder(relay.chat_timeout).no_proxy().build()?;
