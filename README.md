@@ -12,7 +12,7 @@ Written in Rust with axum and wreq.
   - a Vibe `metadata` block on `/v1/chat/completions` (`os`, `arch`, `os_version`, `version`, `session_id`, `call_type`, `call_source`, `host_kind`, `message_id`, `agent_entrypoint`, `agent_version`, `client_name`, `client_version`, `terminal_emulator`), mirroring `vibe/core/telemetry/build_metadata.py`
   - `Accept: text/event-stream` / `application/json` following the request's `stream` flag, like the mistralai SDK
   - `Accept-Encoding: gzip, deflate, br, zstd` and `Connection: keep-alive`, with Vibe's HTTP/1.1 header casing and order on chat requests
-  - Each upstream chat request uses a fresh HTTP client and connection pool, as Vibe does for each completion. The proxy sends `Connection: keep-alive` and then drops that pool when the response finishes or the stream is dropped. Model listing and discovery share a separate pool.
+  - Each upstream chat request uses a fresh HTTP client and connection pool, as Vibe does for each completion. The proxy sends `Connection: keep-alive` and then drops that pool when the response finishes or the stream is dropped. Model listing uses a separate pool.
   - `message_id` stays the same while the number of `user` messages in a session stays the same. A new count gets an `rs-<hex Unix nanoseconds>` ID and `main_call`; follow-ups use `secondary_call`. Override `call_type` with `x-vibe-call-type`.
   - a missing `model` defaults to `mistral-large-4-0` (vibe 3.2.0's active model)
   - a missing `temperature` defaults to `1.0` on `/v1/chat/completions`
@@ -24,8 +24,8 @@ Written in Rust with axum and wreq.
   2. `MISTRAL_API_KEY` in `$VIBE_HOME/.env` (default `~/.vibe/.env`)
   3. OS keyring via `secret-tool`: service `ai.mistral.vibe` (legacy `vibe`), account `MISTRAL_API_KEY`
 - **Supported API routes** are `POST /v1/chat/completions` and `GET /v1/models`, with aliases at `/chat/completions` and `/models`. Health checks are served locally at `/`, `/health`, and `/healthz`. Unknown paths return `404` and unsupported methods on known paths return `405`.
-- **Model alias mapping**: `model` ids matching Vibe's built-in aliases or `[[models]]` entries in `$VIBE_HOME/config.toml` are rewritten to the provider model name; unknown ids pass through untouched.
-- **`/v1/models`** gets model IDs from Mistral's Vibe catalog (`GET /v1/model-catalog?surface=vibe-code`) and merges them with the GitHub discovery catalog and local aliases. It returns an OpenAI `{"object":"list","data":[...]}` response, using the other sources if Mistral's catalog is unavailable.
+- **`/v1/models`** gets model IDs from Mistral's Vibe catalog (`GET /v1/model-catalog?surface=vibe-code`) and returns them in OpenAI's `{"object":"list","data":[...]}` format. The list is empty if the catalog is unavailable.
+- **Chat model IDs** are sent to Mistral as supplied.
 - **`x-affinity`**: the proxy uses the first available session key from `x-affinity`, `x-opencode-session-id`, or a nonblank `prompt_cache_key` string in the chat request body that can be sent as a header value. It uses the same key for upstream affinity and `metadata.session_id`, and remembers the latest turn for up to 10,000 sessions. Requests without a session key get a fresh affinity ID.
 - **Context-overflow rewriting**: upstream `400` responses of the form `Prompt N > M maximum context length` are rewritten into the common `context_length_exceeded` form, so clients (e.g. OpenCode) recognize them and can compact + retry.
 
@@ -53,7 +53,7 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:6933/v1`.
 ```sh
 curl http://127.0.0.1:6933/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"vibe-default","messages":[{"role":"user","content":"hello"}]}'
+  -d '{"model":"mistral-large-4-0","messages":[{"role":"user","content":"hello"}]}'
 ```
 
 ## Configuration
@@ -68,7 +68,7 @@ curl http://127.0.0.1:6933/v1/chat/completions \
 | `VIBE_PROXY_VIBE_VERSION` | `3.2.0` | Vibe version reported in the `Mistral-Vibe/<v>` user-agent |
 | `VIBE_PROXY_ENTRYPOINT` | `cli` | `metadata.agent_entrypoint` (`cli`, `programmatic`, `acp`, `desktop`) |
 | `VIBE_PROXY_CLIENT_NAME` | `vibe_rs` | `metadata.client_name` (interactive CLI); `vibe_programmatic` in headless runs |
-| `VIBE_HOME` | `~/.vibe` | Vibe config directory (`.env`, `config.toml`) |
+| `VIBE_HOME` | `~/.vibe` | Vibe directory containing `.env` |
 | `MISTRAL_API_KEY` | unset | Overrides keyring/dotenv resolution |
 
 ## Credits

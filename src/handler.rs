@@ -1,14 +1,12 @@
 //! Chat completions and model listing for Mistral's OpenAI-compatible API.
 //!
-//! Upstream requests use the key Vibe stores and an allowlist of client
-//! headers. Model ids that match a Vibe alias in `$VIBE_HOME/config.toml`
-//! are mapped onto the provider model name, and `/v1/models` merges Vibe's
-//! aliases into the upstream list.
+//! Upstream requests use the key Vibe stores and an allowlist of client headers.
 //!
 //! Additional features:
 //! - Forwards x-affinity header (or uses a generated session ID) for Mistral's prompt cache
 //! - Rewrites Mistral's context overflow errors to OpenCode-compatible format
 
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -27,11 +25,13 @@ use uuid::Uuid;
 
 use crate::chat_body;
 use crate::key;
-use crate::models::{DEFAULT_MODEL_NAME, ModelRegistry};
 use crate::normalize;
 use crate::overflow::rewrite_overflow_response;
 use crate::python_tls::PythonTls;
 use crate::vibe::{self, VibeIdentity};
+
+/// The model ID Vibe uses by default.
+const DEFAULT_MODEL_NAME: &str = "mistral-large-4-0";
 
 /// Client headers copied directly upstream to describe the request body.
 const ALLOWED_CLIENT_HEADERS: [HeaderName; 2] = [header::CONTENT_TYPE, header::CONTENT_ENCODING];
@@ -51,7 +51,7 @@ const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
 const SESSION_CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 pub struct AppState {
-    /// Shared client for model catalogs and native HTTPS.
+    /// Shared client for the model catalog and native HTTPS.
     pub client: wreq::Client,
     pub python_tls: Option<PythonTls>,
     pub upstream_timeout: Duration,
@@ -59,12 +59,6 @@ pub struct AppState {
     pub api_base: String,
     /// Optional key clients must present to the proxy itself.
     pub proxy_api_key: Option<String>,
-    pub models: ModelRegistry,
-    /// URL of a remotely scraped `models.json` catalog merged into
-    /// `/v1/models`; empty disables remote discovery.
-    pub discovery_url: Option<String>,
-    /// Cached `{ttl, ids}` from the last successful discovery fetch.
-    pub discovery_cache: Mutex<Option<(std::time::Instant, Vec<String>)>>,
     /// The vibe fingerprint stamped onto forwarded requests.
     pub vibe: VibeIdentity,
     pub sessions: Mutex<Sessions>,
@@ -157,67 +151,37 @@ pub async fn health() -> impl IntoResponse {
     (StatusCode::OK, "I'm alive!")
 }
 
-/// Rewrite the `model` field of a chat/completions request body: Vibe aliases
-/// map onto the provider model name, a missing `model` gets vibe's default,
-/// and everything else passes through untouched (unknown Mistral ids stay
-/// valid).
-fn map_request_model(models: &ModelRegistry, body: &mut Value) {
-    if let Some(obj) = body.as_object_mut() {
-        match obj.get("model").and_then(|m| m.as_str()) {
-            Some(model) if model != "vibe-default" => {
-                let resolved = models.resolve(model);
-                if resolved != model {
-                    obj.insert("model".to_string(), Value::String(resolved));
-                }
-            }
-            _ => {
-                obj.insert(
-                    "model".to_string(),
-                    Value::String(DEFAULT_MODEL_NAME.to_string()),
-                );
-            }
-        }
-    }
-}
-
-/// How long a successful remote-discovery fetch is trusted.
-const DISCOVERY_TTL: Duration = Duration::from_secs(60);
-
-/// Merge the upstream Vibe catalog with model ids discovered from the
-/// community-scraped `mistral-models` catalog and the proxy's own registry,
-/// always returning the OpenAI `{"object": "list", "data": [...]}` shape.
+/// Return Mistral's Vibe catalog in the OpenAI model list format.
 async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
     if let Err(resp) = check_auth(state, headers) {
         return *resp;
     }
 
-    let mut data: Vec<Value> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-
-    if let Some(key) = key::resolve_api_key() {
-        for id in catalog_ids(
-            &state.client,
-            &state.api_base,
-            &key,
-            state.python_tls.as_ref(),
-        )
-        .await
-        {
-            push_model(&mut data, &mut seen, &id, "mistralai");
+    let ids = match key::resolve_api_key() {
+        Some(key) => {
+            catalog_ids(
+                &state.client,
+                &state.api_base,
+                &key,
+                state.python_tls.as_ref(),
+            )
+            .await
         }
-    }
+        None => Vec::new(),
+    };
 
-    // Discovery cache: ids scraped from docs.mistral.ai by the
-    // mistral-models project, so partner models show up before the API
-    // itself lists them.
-    for id in discovered_ids(state).await {
-        push_model(&mut data, &mut seen, &id, "mistral-models");
-    }
-
-    // Local registry last, so config aliases always resolve in listings.
-    for id in &state.models.ids {
-        push_model(&mut data, &mut seen, id, "mistral-vibe");
-    }
+    let mut seen = HashSet::new();
+    let data: Vec<Value> = ids
+        .iter()
+        .filter(|id| seen.insert(*id))
+        .map(|id| {
+            serde_json::json!({
+                "id": id,
+                "object": "model",
+                "owned_by": "mistralai",
+            })
+        })
+        .collect();
 
     Json(serde_json::json!({ "object": "list", "data": data })).into_response()
 }
@@ -263,79 +227,6 @@ async fn catalog_ids(
             (!id.is_empty() && !label.is_empty()).then(|| id.to_owned())
         })
         .collect()
-}
-
-/// Insert `id` into the listing unless it is already present.
-fn push_model(data: &mut Vec<Value>, seen: &mut Vec<String>, id: &str, owned_by: &str) {
-    if seen.iter().any(|k| k == id) {
-        return;
-    }
-    seen.push(id.to_string());
-    data.push(serde_json::json!({
-        "id": id,
-        "object": "model",
-        "owned_by": owned_by,
-    }));
-}
-
-/// Model ids from the remote discovery catalog, served from the cache when
-/// fresh and refreshed otherwise. Failures fall back to the last known list.
-async fn discovered_ids(state: &AppState) -> Vec<String> {
-    let Some(url) = state.discovery_url.as_deref() else {
-        return Vec::new();
-    };
-    {
-        let cache = state.discovery_cache.lock().unwrap();
-        if let Some((at, ids)) = cache.as_ref()
-            && at.elapsed() < DISCOVERY_TTL
-        {
-            return ids.clone();
-        }
-    }
-    match state.client.get(url).send().await {
-        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-            Ok(doc) => {
-                let ids: Vec<String> = doc["models"]
-                    .as_array()
-                    .map(|models| {
-                        models
-                            .iter()
-                            .filter_map(|m| m.get("api_ids").and_then(|a| a.as_array()))
-                            .flat_map(|ids| {
-                                ids.iter().filter_map(|i| i.as_str()).map(str::to_string)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut cache = state.discovery_cache.lock().unwrap();
-                *cache = Some((std::time::Instant::now(), ids.clone()));
-                ids
-            }
-            Err(e) => {
-                warn!("discovery parse failed for {url}: {e}");
-                cached_ids(state)
-            }
-        },
-        Ok(resp) => {
-            warn!("discovery fetch {url} returned {}", resp.status());
-            cached_ids(state)
-        }
-        Err(e) => {
-            warn!("discovery fetch {url} failed: {e}");
-            cached_ids(state)
-        }
-    }
-}
-
-/// The last successfully discovered ids, if any.
-fn cached_ids(state: &AppState) -> Vec<String> {
-    state
-        .discovery_cache
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|(_, ids)| ids.clone())
-        .unwrap_or_default()
 }
 
 async fn forward_chat(
@@ -399,7 +290,9 @@ async fn forward_chat(
 
     let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
     let stream_requested = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    map_request_model(&state.models, &mut body);
+    if !body["model"].is_string() {
+        body["model"] = Value::String(DEFAULT_MODEL_NAME.to_owned());
+    }
     normalize::normalize_request(&mut body);
     body["metadata"] = state
         .vibe
@@ -619,7 +512,6 @@ pub async fn chat_completions(
     forward_chat(&state, parts.uri.query(), parts.headers, bytes).await
 }
 
-/// /v1/models with Vibe aliases merged in.
 pub async fn models_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     list_models(&state, &headers).await
 }

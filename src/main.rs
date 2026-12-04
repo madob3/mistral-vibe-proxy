@@ -1,7 +1,6 @@
 mod chat_body;
 mod handler;
 mod key;
-mod models;
 mod normalize;
 mod overflow;
 mod python_tls;
@@ -17,13 +16,8 @@ use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::handler::{AppState, build_client};
-use crate::models::ModelRegistry;
 use crate::python_tls::PythonTls;
 use crate::vibe::VibeIdentity;
-
-/// Remote model catalog scraped daily by morawskidotmy/mistral-models.
-const DEFAULT_DISCOVERY_URL: &str =
-    "https://raw.githubusercontent.com/morawskidotmy/mistral-models/main/models.json";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -55,7 +49,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let model_registry = ModelRegistry::load();
     let vibe_identity = VibeIdentity::load();
     info!(
         "vibe identity: {} (entrypoint: {}, client: {})",
@@ -64,19 +57,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         vibe_identity.client_name
     );
     let state = Arc::new(AppState {
-        discovery_url: Some(
-            std::env::var("VIBE_PROXY_DISCOVERY_URL")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| DEFAULT_DISCOVERY_URL.to_string()),
-        ),
-        discovery_cache: Mutex::new(None),
         client: build_client(timeout),
         python_tls: PythonTls::start(&api_base, timeout).await,
         upstream_timeout: timeout,
         api_base,
         proxy_api_key,
-        models: model_registry,
         vibe: vibe_identity,
         sessions: Mutex::default(),
     });
