@@ -189,7 +189,7 @@ fn map_request_model(models: &ModelRegistry, body: &mut Value) {
 /// How long a successful remote-discovery fetch is trusted.
 const DISCOVERY_TTL: Duration = Duration::from_secs(60);
 
-/// Merge the upstream /models listing with model ids discovered from the
+/// Merge the upstream Vibe catalog with model ids discovered from the
 /// community-scraped `mistral-models` catalog and the proxy's own registry,
 /// always returning the OpenAI `{"object": "list", "data": [...]}` shape.
 async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
@@ -200,30 +200,9 @@ async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
     let mut data: Vec<Value> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
 
-    // Live upstream listing first: it carries rich metadata per model.
     if let Some(key) = key::resolve_api_key() {
-        match state
-            .client
-            .get(format!("{}/models", state.api_base))
-            .bearer_auth(&key)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(bytes) = resp.bytes().await {
-                    if let Ok(Value::Object(ref obj)) = serde_json::from_slice::<Value>(&bytes) {
-                        if let Some(Value::Array(items)) = obj.get("data") {
-                            for item in items {
-                                if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
-                                    push_model(&mut data, &mut seen, id, "mistralai");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(resp) => warn!("upstream /models returned {}", resp.status()),
-            Err(e) => warn!("upstream /models request failed: {e}"),
+        for id in catalog_ids(&state.client, &state.api_base, &key).await {
+            push_model(&mut data, &mut seen, &id, "mistralai");
         }
     }
 
@@ -240,6 +219,46 @@ async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
     }
 
     Json(serde_json::json!({ "object": "list", "data": data })).into_response()
+}
+
+/// Fetch the IDs needed for the OpenAI model listing from Vibe's catalog.
+async fn catalog_ids(client: &wreq::Client, api_base: &str, key: &str) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        models: Vec<Value>,
+    }
+
+    let response = match vibe::model_catalog_request(client, api_base, key)
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            warn!("upstream /model-catalog returned {}", response.status());
+            return Vec::new();
+        }
+        Err(error) => {
+            warn!("upstream /model-catalog request failed: {error}");
+            return Vec::new();
+        }
+    };
+
+    let catalog = match response.json::<Catalog>().await {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            warn!("upstream /model-catalog response could not be parsed: {error}");
+            return Vec::new();
+        }
+    };
+    catalog
+        .models
+        .iter()
+        .filter_map(|model| {
+            let id = model.get("id")?.as_str()?;
+            let label = model.get("label")?.as_str()?;
+            (!id.is_empty() && !label.is_empty()).then(|| id.to_owned())
+        })
+        .collect()
 }
 
 /// Insert `id` into the listing unless it is already present.
@@ -587,7 +606,7 @@ fn chat_request(
         .deflate(true)
         .brotli(true)
         .zstd(true)
-        .header(header::ACCEPT_ENCODING, vibe::CHAT_ACCEPT_ENCODING)
+        .header(header::ACCEPT_ENCODING, vibe::HTTPX_ACCEPT_ENCODING)
         .header(header::CONNECTION, "keep-alive")
         .header(
             header::ACCEPT,
@@ -764,6 +783,51 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[tokio::test]
+    async fn model_catalog_request_matches_vibe_and_reads_model_ids() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap();
+        let client = build_client(Duration::from_secs(5));
+        let api_base = format!("http://{host}/v1");
+        let capture = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut head = String::new();
+            loop {
+                let next = head.len();
+                assert_ne!(socket.read_line(&mut head).await.unwrap(), 0);
+                if &head[next..] == "\r\n" {
+                    break;
+                }
+            }
+            assert_eq!(
+                head,
+                format!(
+                    "GET /v1/model-catalog?surface=vibe-code HTTP/1.1\r\n\
+                     Host: {host}\r\n\
+                     Accept: */*\r\n\
+                     Accept-Encoding: gzip, deflate, br, zstd\r\n\
+                     Connection: keep-alive\r\n\
+                     User-Agent: python-httpx2/2.16.0\r\n\
+                     Authorization: Bearer upstream-key\r\n\r\n"
+                )
+            );
+            let body = r#"{"models":[{"id":"catalog-model","label":"Catalog Model"},{"id":"missing-label"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        };
+
+        let (ids, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(catalog_ids(&client, &api_base, "upstream-key"), capture)
+        })
+        .await
+        .unwrap();
+        assert_eq!(ids, ["catalog-model"]);
     }
 
     #[test]

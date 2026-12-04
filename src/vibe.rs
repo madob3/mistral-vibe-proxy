@@ -4,9 +4,9 @@
 //! Ground truth is vibe 3.2.0 (public source: github.com/mistralai/mistral-vibe,
 //! plus a wire capture of a real headless run):
 //!
-//! - `user-agent: mistral-client-python/Mistral-Vibe/<version>` on API calls
-//!   (`vibe/utils/http.py::get_user_agent`); a raw httpx telemetry call to
-//!   `/v1/datalake/events` keeps the httpx UA, everything else uses this one.
+//! - `user-agent: mistral-client-python/Mistral-Vibe/<version>` on chat requests
+//!   (`vibe/utils/http.py::get_user_agent`). The model catalog uses the
+//!   default httpx2 user agent (`vibe/core/model_catalog/client.py`).
 //! - `x-affinity: <session id>` header on chat completions
 //!   (`vibe/_runtime_config.py::request_headers`), sharing the session id in
 //!   the request body's `metadata` for upstream prompt-cache routing.
@@ -24,10 +24,45 @@
 //! Clients can override per request with `x-vibe-*` headers (see `README`);
 //! those, and `x-opencode-*` companions, never reach upstream.
 
+use std::time::Duration;
+
 use serde_json::{Map, Value};
+use wreq::header;
 use wreq::header::OrigHeaderMap;
 
-pub const CHAT_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
+pub const HTTPX_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
+
+pub fn model_catalog_request(
+    client: &wreq::Client,
+    api_base: &str,
+    key: &str,
+) -> wreq::RequestBuilder {
+    let mut header_order = OrigHeaderMap::new();
+    for name in [
+        "Host",
+        "Accept",
+        "Accept-Encoding",
+        "Connection",
+        "User-Agent",
+        "Authorization",
+    ] {
+        header_order.insert(name);
+    }
+
+    client
+        .get(format!("{api_base}/model-catalog?surface=vibe-code"))
+        .orig_headers(header_order)
+        .timeout(Duration::from_secs(5))
+        .gzip(true)
+        .deflate(true)
+        .brotli(true)
+        .zstd(true)
+        .header(header::ACCEPT, "*/*")
+        .header(header::ACCEPT_ENCODING, HTTPX_ACCEPT_ENCODING)
+        .header(header::CONNECTION, "keep-alive")
+        .header(header::USER_AGENT, "python-httpx2/2.16.0")
+        .bearer_auth(key)
+}
 
 pub fn chat_header_order() -> OrigHeaderMap {
     let mut header_order = OrigHeaderMap::new();
