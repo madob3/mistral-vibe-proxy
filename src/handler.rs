@@ -30,6 +30,7 @@ use crate::key;
 use crate::models::{ModelRegistry, DEFAULT_MODEL_NAME};
 use crate::normalize;
 use crate::overflow::rewrite_overflow_response;
+use crate::python_tls::PythonTls;
 use crate::vibe::{self, VibeIdentity};
 
 /// Client headers copied directly upstream to describe the request body.
@@ -50,8 +51,9 @@ const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
 const SESSION_CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 pub struct AppState {
-    /// Shared client for model catalogs.
+    /// Shared client for model catalogs and native HTTPS.
     pub client: wreq::Client,
+    pub python_tls: Option<PythonTls>,
     pub upstream_timeout: Duration,
     /// Upstream base, e.g. `https://api.mistral.ai/v1` (no trailing slash).
     pub api_base: String,
@@ -193,7 +195,14 @@ async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
     let mut seen: Vec<String> = Vec::new();
 
     if let Some(key) = key::resolve_api_key() {
-        for id in catalog_ids(&state.client, &state.api_base, &key).await {
+        for id in catalog_ids(
+            &state.client,
+            &state.api_base,
+            &key,
+            state.python_tls.as_ref(),
+        )
+        .await
+        {
             push_model(&mut data, &mut seen, &id, "mistralai");
         }
     }
@@ -214,16 +223,19 @@ async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
 }
 
 /// Fetch the IDs needed for the OpenAI model listing from Vibe's catalog.
-async fn catalog_ids(client: &wreq::Client, api_base: &str, key: &str) -> Vec<String> {
+async fn catalog_ids(
+    client: &wreq::Client,
+    api_base: &str,
+    key: &str,
+    python_tls: Option<&PythonTls>,
+) -> Vec<String> {
     #[derive(serde::Deserialize)]
     struct Catalog {
         models: Vec<Value>,
     }
 
-    let response = match vibe::model_catalog_request(client, api_base, key)
-        .send()
-        .await
-    {
+    let request = vibe::model_catalog_request(client, api_base, key);
+    let response = match PythonTls::send(python_tls, request).await {
         Ok(response) if response.status().is_success() => response,
         Ok(response) => {
             warn!("upstream /model-catalog returned {}", response.status());
@@ -415,7 +427,7 @@ async fn forward_chat(
         .header(header::USER_AGENT, state.vibe.user_agent());
     let request = chat_request(request, &headers, stream_requested);
 
-    let upstream_resp = match request.body(body).send().await {
+    let upstream_resp = match PythonTls::send(state.python_tls.as_ref(), request.body(body)).await {
         Ok(r) => r,
         Err(e) => {
             warn!("upstream request to {url} failed: {e}");
@@ -610,21 +622,25 @@ pub async fn models_route(State(state): State<Arc<AppState>>, headers: HeaderMap
 }
 
 pub fn build_client(timeout: Duration) -> wreq::Client {
+    client_builder(timeout)
+        .redirect(wreq::redirect::Policy::limited(10))
+        .build()
+        .expect("failed to build HTTP client")
+}
+
+pub(crate) fn client_builder(timeout: Duration) -> wreq::ClientBuilder {
     wreq::Client::builder()
         .http1_only()
         .default_headers(HeaderMap::from_iter([(
             header::ACCEPT,
             HeaderValue::from_static("*/*"),
         )]))
-        .redirect(wreq::redirect::Policy::limited(10))
         .no_gzip()
         .no_deflate()
         .no_brotli()
         .no_zstd()
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(30))
-        .build()
-        .expect("failed to build HTTP client")
 }
 
 #[cfg(test)]
@@ -774,7 +790,10 @@ mod tests {
         };
 
         let (ids, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(catalog_ids(&client, &api_base, "upstream-key"), capture)
+            tokio::join!(
+                catalog_ids(&client, &api_base, "upstream-key", None),
+                capture
+            )
         })
         .await
         .unwrap();

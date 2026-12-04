@@ -4,6 +4,7 @@ mod key;
 mod models;
 mod normalize;
 mod overflow;
+mod python_tls;
 mod vibe;
 
 use std::net::SocketAddr;
@@ -17,6 +18,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::handler::{build_client, AppState};
 use crate::models::ModelRegistry;
+use crate::python_tls::PythonTls;
 use crate::vibe::VibeIdentity;
 
 /// Remote model catalog scraped daily by morawskidotmy/mistral-models.
@@ -70,6 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         ),
         discovery_cache: Mutex::new(None),
         client: build_client(timeout),
+        python_tls: PythonTls::start(&api_base, timeout).await,
         upstream_timeout: timeout,
         api_base,
         proxy_api_key,
