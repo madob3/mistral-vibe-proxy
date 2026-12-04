@@ -38,6 +38,11 @@ const REQUEST_FIELDS: &[&str] = &[
 ];
 
 pub fn encode(body: &mut Value) -> serde_json::Result<Vec<u8>> {
+    if let Some(object) = body.as_object_mut() {
+        object
+            .entry("temperature")
+            .or_insert_with(|| Value::from(1.0));
+    }
     order_fields(body, REQUEST_FIELDS);
     for message in array_field(body, "messages") {
         order_message(message);
@@ -236,6 +241,16 @@ impl Formatter for AsciiJson {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_body_defaults_missing_temperature() {
+        let mut body = serde_json::json!({"messages": [], "stream": true});
+
+        assert_eq!(
+            encode(&mut body).unwrap(),
+            br#"{"messages":[],"temperature":1.0,"stream":true}"#,
+        );
+    }
 
     #[test]
     fn chat_body_uses_sdk_field_order_and_ascii_escapes() {
