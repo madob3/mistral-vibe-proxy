@@ -18,11 +18,35 @@
 //!   `message_id` ("user-turn-<hex>-<n>").
 //! - `Accept: text/event-stream` when streaming, `application/json` otherwise
 //!   (set by the mistralai SDK from the `stream` flag).
+//! - httpx's `Accept-Encoding` and `Connection` defaults, with the SDK's
+//!   original HTTP/1.1 header spelling and order.
 //!
 //! Clients can override per request with `x-vibe-*` headers (see `README`);
 //! those, and `x-opencode-*` companions, never reach upstream.
 
 use serde_json::{Map, Value};
+use wreq::header::OrigHeaderMap;
+
+pub const CHAT_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
+
+pub fn chat_header_order() -> OrigHeaderMap {
+    let mut header_order = OrigHeaderMap::new();
+    for name in [
+        "Host",
+        "Accept-Encoding",
+        "Connection",
+        "Accept",
+        "user-agent",
+        "Authorization",
+        "content-type",
+        "x-affinity",
+        "Content-Length",
+    ] {
+        header_order.insert(name);
+    }
+
+    header_order
+}
 
 /// Vibe version reported upstream (`Mistral-Vibe/<version>`).
 pub const DEFAULT_VIBE_VERSION: &str = "3.2.0";

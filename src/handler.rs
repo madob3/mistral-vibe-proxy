@@ -46,7 +46,7 @@ const SESSION_ID_HEADER: &str = "x-opencode-session-id";
 const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
 
 pub struct AppState {
-    pub client: reqwest::Client,
+    pub client: wreq::Client,
     /// Upstream base, e.g. `https://api.mistral.ai/v1` (no trailing slash).
     pub api_base: String,
     /// Optional key clients must present to the proxy itself.
@@ -374,26 +374,17 @@ async fn forward(
         stream_requested
     );
 
-    let mut req = state.client.request(method, &url).bearer_auth(&key);
+    let request = state.client.request(method, &url).bearer_auth(&key);
+    let request = sanitize_request_headers(request, &headers)
+        .header(AFFINITY_HEADER, &affinity_value)
+        .header(header::USER_AGENT, state.vibe.user_agent());
+    let request = if is_chat_completions {
+        chat_request(request, &headers, stream_requested)
+    } else {
+        request
+    };
 
-    req = req.header(AFFINITY_HEADER, &affinity_value);
-    // Vibe's UA on every API call.
-    req = req.header(header::USER_AGENT, state.vibe.user_agent());
-    // The mistralai SDK sets Accept from the stream flag.
-    if is_chat_completions {
-        req = req.header(
-            header::ACCEPT,
-            if stream_requested {
-                "text/event-stream"
-            } else {
-                "application/json"
-            },
-        );
-    }
-
-    req = sanitize_request_headers(req, &headers);
-
-    let upstream_resp = match req.body(reqwest::Body::from(body)).send().await {
+    let upstream_resp = match request.body(body).send().await {
         Ok(r) => r,
         Err(e) => {
             warn!("upstream request to {url} failed: {e}");
@@ -405,17 +396,13 @@ async fn forward(
         }
     };
 
-    let status =
-        StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-
-    // Extract headers first, before any potential body consumption
+    let status = upstream_resp.status();
     let upstream_headers = upstream_resp.headers().clone();
 
     // For non-streaming BAD_REQUEST responses, check for overflow errors
     if status == StatusCode::BAD_REQUEST && !stream_requested {
         // Need to check for overflow errors - consume the body
-        let resp_for_body = upstream_resp;
-        if let Ok(body_bytes) = resp_for_body.bytes().await {
+        if let Ok(body_bytes) = upstream_resp.bytes().await {
             if let Some(rewritten) = rewrite_overflow_response(status, &body_bytes) {
                 return rewritten;
             }
@@ -529,22 +516,49 @@ async fn forward(
     }
 
     // Non-chat responses pass through untouched.
-    let stream = upstream_resp
-        .bytes_stream()
-        .map(|r| r.map_err(std::io::Error::other));
-    response.body(Body::from_stream(stream)).unwrap()
+    response
+        .body(Body::from_stream(upstream_resp.bytes_stream()))
+        .unwrap()
+}
+
+fn chat_request(
+    mut request: wreq::RequestBuilder,
+    headers: &HeaderMap,
+    stream: bool,
+) -> wreq::RequestBuilder {
+    if !headers.contains_key(header::CONTENT_TYPE) {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+    }
+
+    request
+        .orig_headers(vibe::chat_header_order())
+        .gzip(true)
+        .deflate(true)
+        .brotli(true)
+        .zstd(true)
+        .header(header::ACCEPT_ENCODING, vibe::CHAT_ACCEPT_ENCODING)
+        .header(header::CONNECTION, "keep-alive")
+        .header(
+            header::ACCEPT,
+            if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        )
 }
 
 fn sanitize_request_headers(
-    mut request: reqwest::RequestBuilder,
+    request: wreq::RequestBuilder,
     headers: &HeaderMap,
-) -> reqwest::RequestBuilder {
+) -> wreq::RequestBuilder {
+    let mut allowed = HeaderMap::new();
     for name in ALLOWED_CLIENT_HEADERS {
         for value in headers.get_all(&name) {
-            request = request.header(&name, value);
+            allowed.append(&name, value.clone());
         }
     }
-    request
+    request.headers(allowed)
 }
 
 /// Axum extractor glue for forwarded routes.
@@ -574,8 +588,18 @@ pub async fn models_route(State(state): State<Arc<AppState>>, headers: HeaderMap
     list_models(&state, &headers).await
 }
 
-pub fn build_client(timeout: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
+pub fn build_client(timeout: Duration) -> wreq::Client {
+    wreq::Client::builder()
+        .http1_only()
+        .default_headers(HeaderMap::from_iter([(
+            header::ACCEPT,
+            HeaderValue::from_static("*/*"),
+        )]))
+        .redirect(wreq::redirect::Policy::limited(10))
+        .no_gzip()
+        .no_deflate()
+        .no_brotli()
+        .no_zstd()
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(30))
         .build()
@@ -585,6 +609,77 @@ pub fn build_client(timeout: Duration) -> reqwest::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn chat_request_matches_vibe_http1_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap();
+        let client = build_client(Duration::from_secs(5));
+
+        for (stream, accept) in [(false, "application/json"), (true, "text/event-stream")] {
+            let mut downstream = HeaderMap::new();
+            downstream.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+            downstream.insert(header::CONNECTION, HeaderValue::from_static("close"));
+            let request = client
+                .post(format!("http://{host}/v1/chat/completions"))
+                .bearer_auth("upstream-key")
+                .header(
+                    header::USER_AGENT,
+                    "mistral-client-python/Mistral-Vibe/3.2.0",
+                )
+                .header(AFFINITY_HEADER, "test-session");
+            let request = sanitize_request_headers(request, &downstream);
+            let request = chat_request(request, &downstream, stream).body("{}");
+
+            let capture = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut head = String::new();
+                loop {
+                    let next = head.len();
+                    assert_ne!(socket.read_line(&mut head).await.unwrap(), 0);
+                    if &head[next..] == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = [0; 2];
+                socket.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"{}");
+                socket
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                head
+            };
+
+            let (response, head) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(request.send(), capture)
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.unwrap().status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                head,
+                format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\n\
+                     Host: {host}\r\n\
+                     Accept-Encoding: gzip, deflate, br, zstd\r\n\
+                     Connection: keep-alive\r\n\
+                     Accept: {accept}\r\n\
+                     user-agent: mistral-client-python/Mistral-Vibe/3.2.0\r\n\
+                     Authorization: Bearer upstream-key\r\n\
+                     content-type: application/json\r\n\
+                     x-affinity: test-session\r\n\
+                     Content-Length: 2\r\n\r\n"
+                )
+            );
+        }
+    }
 
     #[test]
     fn forwards_only_allowlisted_client_headers() {
@@ -600,6 +695,8 @@ mod tests {
             "x-affinity",
             "user-agent",
             "accept",
+            "accept-encoding",
+            "connection",
         ] {
             headers.insert(name, HeaderValue::from_static("client-value"));
         }
@@ -610,7 +707,7 @@ mod tests {
         headers.append(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         headers.append(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
 
-        let request = reqwest::Client::new()
+        let request = wreq::Client::new()
             .post("http://127.0.0.1/chat/completions")
             .bearer_auth("upstream-key");
         let request = sanitize_request_headers(request, &headers).build().unwrap();

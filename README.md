@@ -2,7 +2,7 @@
 
 A small transparent HTTP proxy that exposes Mistral's OpenAI-compatible API using the key stored by [Mistral Vibe](https://mistral.ai/products/vibe). If `vibe` works on your machine, this proxy works — you don't need to copy a key.
 
-Written in Rust (axum + reqwest).
+Written in Rust with axum and wreq.
 
 ## What it does
 
@@ -10,7 +10,8 @@ Written in Rust (axum + reqwest).
   - `user-agent: mistral-client-python/Mistral-Vibe/<version>` (default `3.2.0`)
   - `x-affinity: <session id>`, shared with the request's `metadata.session_id` for prompt-cache routing
   - a Vibe `metadata` block on `/v1/chat/completions` (`os`, `arch`, `os_version`, `version`, `session_id`, `call_type`, `call_source`, `host_kind`, `message_id`, `agent_entrypoint`, `agent_version`, `client_name`, `client_version`, `terminal_emulator`), mirroring `vibe/core/telemetry/build_metadata.py`
-  - `accept: text/event-stream` / `application/json` following the request's `stream` flag, like the mistralai SDK
+  - `Accept: text/event-stream` / `application/json` following the request's `stream` flag, like the mistralai SDK
+  - `Accept-Encoding: gzip, deflate, br, zstd` and `Connection: keep-alive`, with Vibe's HTTP/1.1 header casing and order on chat requests
   - `call_type` is `main_call` on a session's first completion and `secondary_call` afterwards; override with `x-vibe-call-type`
   - a missing `model` defaults to `mistral-large-4-0` (vibe 3.2.0's active model)
 - **Request header allowlist**. The proxy copies only `Content-Type` and `Content-Encoding` from client requests. It sets upstream authentication from Vibe's key and applies the affinity and request metadata rules above.
@@ -35,6 +36,8 @@ tools present themselves exactly like the `vibe` CLI (user-agent, `x-affinity`,
 your dedicated Vibe allowance keeps covering them.
 
 ## Usage
+
+Builds require a C/C++ toolchain, CMake, and libclang for wreq's TLS dependency.
 
 ```sh
 cargo build --release

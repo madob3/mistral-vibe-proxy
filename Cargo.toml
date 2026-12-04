@@ -13,7 +13,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bytes = "1.0"
 toml = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+wreq = { version = "0.16.5", features = ["stream", "json", "gzip", "deflate", "brotli", "zstd"] }
 futures-util = "0.3"
 http-body-util = "0.1"
 uuid = { version = "1.0", features = ["v4"] }
