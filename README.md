@@ -17,8 +17,9 @@ Written in Rust with axum and wreq.
   - a missing `model` defaults to `mistral-large-4-0` (vibe 3.2.0's active model)
   - a missing `temperature` defaults to `1.0` on `/v1/chat/completions`
   - a missing `reasoning_effort` defaults to `"high"` on `/v1/chat/completions`
+  - `max_completion_tokens` supplies `max_tokens` when the client omits `max_tokens`
 - **Request header allowlist**. The proxy copies only `Content-Type` and `Content-Encoding` from client requests. It sets upstream authentication from Vibe's key and applies the affinity and request metadata rules above.
-- **Chat request body allowlist**. The proxy forwards only top-level JSON fields used by Vibe or documented for [Mistral chat completions](https://docs.mistral.ai/api/endpoint/chat). It consumes `prompt_cache_key` as a session affinity fallback and removes the field from the upstream body. Requests must contain a JSON object.
+- **Chat request body allowlist**. The proxy parses a JSON object, applies request transformations, then sanitizes it against an ordered schema based on [Mistral chat completions](https://docs.mistral.ai/api/endpoint/chat) and Vibe's SDK. The schema applies to nested API objects and preserves caller-defined tool arguments, metadata, and JSON schemas. The proxy consumes `prompt_cache_key` as a session affinity fallback before sanitization.
 - **Key resolution, mirroring `vibe` itself** (env wins, re-read every 60 s):
   1. `MISTRAL_API_KEY` in the proxy's environment
   2. `MISTRAL_API_KEY` in `$VIBE_HOME/.env` (default `~/.vibe/.env`)

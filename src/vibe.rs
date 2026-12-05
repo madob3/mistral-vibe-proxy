@@ -23,7 +23,10 @@
 //! Clients can override per request with `x-vibe-*` headers (see `README`);
 //! those, and `x-opencode-*` companions, never reach upstream.
 
-use serde_json::{Map, Value};
+use std::io::{self, Write};
+
+use serde::Serialize;
+use serde_json::{Map, Serializer, Value, ser::Formatter};
 use wreq::header::OrigHeaderMap;
 
 pub const HTTPX_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
@@ -45,6 +48,33 @@ pub fn chat_header_order() -> OrigHeaderMap {
     }
 
     header_order
+}
+
+pub fn encode_chat_request(body: &Value) -> serde_json::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    body.serialize(&mut Serializer::with_formatter(&mut bytes, AsciiJson))?;
+    Ok(bytes)
+}
+
+/// The SDK calls Python's json.dumps with compact separators and default ASCII escaping.
+struct AsciiJson;
+
+impl Formatter for AsciiJson {
+    fn write_string_fragment<W: ?Sized + Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        let mut start = 0;
+        for (index, ch) in fragment.char_indices().filter(|&(_, ch)| ch >= '\u{7f}') {
+            writer.write_all(&fragment.as_bytes()[start..index])?;
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                write!(writer, "\\u{unit:04x}")?;
+            }
+            start = index + ch.len_utf8();
+        }
+        writer.write_all(&fragment.as_bytes()[start..])
+    }
 }
 
 /// Vibe version reported upstream (`Mistral-Vibe/<version>`).

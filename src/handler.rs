@@ -22,15 +22,11 @@ use serde_json::Value;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::chat_body;
 use crate::key;
-use crate::normalize;
 use crate::overflow::rewrite_overflow_response;
 use crate::python_tls::PythonTls;
 use crate::vibe::{self, VibeIdentity};
-
-/// The model ID Vibe uses by default.
-const DEFAULT_MODEL_NAME: &str = "mistral-large-4-0";
+use crate::{sanitize, transform};
 
 /// Client headers copied directly upstream to describe the request body.
 const ALLOWED_CLIENT_HEADERS: [HeaderName; 2] = [header::CONTENT_TYPE, header::CONTENT_ENCODING];
@@ -211,14 +207,12 @@ async fn forward_chat(
 
     let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
     let stream_requested = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    if !body["model"].is_string() {
-        body["model"] = Value::String(DEFAULT_MODEL_NAME.to_owned());
-    }
-    normalize::normalize_request(&mut body);
-    body["metadata"] = state
+    let metadata = state
         .vibe
         .request_metadata(&affinity_value, call_type, &message_id);
-    let body = match chat_body::encode(&mut body) {
+    transform::request(&mut body, metadata);
+    sanitize::request(&mut body);
+    let body = match vibe::encode_chat_request(&body) {
         Ok(body) => body,
         Err(error) => {
             warn!("failed to encode chat request: {error}");
@@ -318,7 +312,7 @@ async fn forward_chat(
         // Buffer the JSON body and rewrite message.content.
         if let Ok(body_bytes) = upstream_resp.bytes().await {
             if let Ok(mut v) = serde_json::from_slice::<Value>(&body_bytes) {
-                normalize::normalize_completion(&mut v);
+                transform::completion_response(&mut v);
                 if let Ok(rewritten) = serde_json::to_vec(&v) {
                     let mut resp2 = Response::builder().status(status);
                     {
@@ -371,7 +365,7 @@ async fn forward_chat(
         let _ = &chat_client;
         chunk.map_err(std::io::Error::other)
     });
-    let stream = normalize::SseNormalizer::new(stream);
+    let stream = transform::SseNormalizer::new(stream);
     response.body(Body::from_stream(stream)).unwrap()
 }
 
@@ -460,6 +454,33 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn chat_request_transforms_then_uses_sdk_wire_format() {
+        let mut body: Value = serde_json::from_str(
+            r#"{
+                "stream":false,
+                "messages":[{"role":"user","content":"héllo 😀 \\u00e9\u007f"}],
+                "model":"test-model",
+                "tools":[{"type":"function","function":{"description":"été","parameters":{"z":{},"é":{}},"name":"f"}}],
+                "metadata":{"z":"été","a":"ok"},
+                "temperature":0.0,
+                "max_completion_tokens":256,
+                "reasoning_effort":"low"
+            }"#,
+        )
+        .unwrap();
+        let metadata = body["metadata"].clone();
+        transform::request(&mut body, metadata);
+        sanitize::request(&mut body);
+        let bytes = vibe::encode_chat_request(&body).unwrap();
+
+        assert_eq!(
+            bytes,
+            br#"{"model":"test-model","messages":[{"content":"h\u00e9llo \ud83d\ude00 \\u00e9\u007f","role":"user"}],"temperature":0.0,"max_tokens":256,"stream":false,"metadata":{"z":"\u00e9t\u00e9","a":"ok"},"tools":[{"function":{"name":"f","parameters":{"z":{},"\u00e9":{}},"description":"\u00e9t\u00e9"},"type":"function"}],"reasoning_effort":"low"}"#,
+        );
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body);
+    }
 
     #[test]
     fn chat_session_key_falls_back_to_prompt_cache_key() {

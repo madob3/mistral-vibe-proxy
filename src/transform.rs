@@ -1,4 +1,4 @@
-//! Translates reasoning between Mistral and OpenAI-compatible chat clients.
+//! Adapts chat requests for Mistral and chat responses for OpenAI-compatible clients.
 //!
 //! Mistral reasoning models (the GLM family, Magistral) emit
 //! `delta.content` / `message.content` as an array of chunks:
@@ -14,42 +14,37 @@
 //! DeepSeek convention the AI SDK maps to reasoning parts), `text` becomes
 //! the plain string `content`. Everything else passes through untouched.
 
-use serde_json::{Value, json};
-
 use std::task::Poll;
 
-/// Rewrite one SSE `data:` payload if it is a chunk carrying array content.
-/// Returns `None` when the payload should pass through unmodified.
-pub fn normalize_chunk_event(payload: &str) -> Option<String> {
-    let mut ev: Value = serde_json::from_str(payload).ok()?;
-    let mut changed = false;
-    if let Some(choices) = ev.get_mut("choices").and_then(|c| c.as_array_mut()) {
-        for choice in choices {
-            if let Some(delta) = choice.get_mut("delta") {
-                changed |= flatten_chunks(delta);
-            }
-        }
-    }
-    if changed {
-        Some(serde_json::to_string(&ev).unwrap_or_else(|_| payload.to_string()))
-    } else {
-        None
-    }
-}
+use serde_json::{Value, json};
 
-/// Rewrite a non-streaming completion body in place.
-pub fn normalize_completion(body: &mut Value) {
-    if let Some(choices) = body.get_mut("choices").and_then(|c| c.as_array_mut()) {
-        for choice in choices {
-            if let Some(message) = choice.get_mut("message") {
-                flatten_chunks(message);
-            }
-        }
+/// The model ID Vibe uses by default.
+const DEFAULT_MODEL_NAME: &str = "mistral-large-4-0";
+
+/// Apply defaults, translate client fields, and attach the proxy's request metadata.
+pub fn request(body: &mut Value, metadata: Value) {
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    if !object.get("model").is_some_and(Value::is_string) {
+        object.insert("model".into(), Value::from(DEFAULT_MODEL_NAME));
     }
+    object
+        .entry("temperature")
+        .or_insert_with(|| Value::from(1.0));
+    object
+        .entry("reasoning_effort")
+        .or_insert_with(|| Value::from("high"));
+    if let Some(limit) = object.shift_remove("max_completion_tokens") {
+        object.entry("max_tokens").or_insert(limit);
+    }
+    object.insert("metadata".into(), metadata);
+
+    replay_reasoning(body);
 }
 
 /// Replay client reasoning text as native thinking chunks in assistant history.
-pub fn normalize_request(body: &mut Value) {
+fn replay_reasoning(body: &mut Value) {
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
@@ -87,6 +82,36 @@ pub fn normalize_request(body: &mut Value) {
                 *content = Value::Array(vec![thinking]);
             }
             _ => {}
+        }
+    }
+}
+
+/// Rewrite one SSE `data:` payload if it is a chunk carrying array content.
+/// Returns `None` when the payload should pass through unmodified.
+fn normalize_chunk_event(payload: &str) -> Option<String> {
+    let mut ev: Value = serde_json::from_str(payload).ok()?;
+    let mut changed = false;
+    if let Some(choices) = ev.get_mut("choices").and_then(|c| c.as_array_mut()) {
+        for choice in choices {
+            if let Some(delta) = choice.get_mut("delta") {
+                changed |= flatten_chunks(delta);
+            }
+        }
+    }
+    if changed {
+        Some(serde_json::to_string(&ev).unwrap_or_else(|_| payload.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Rewrite a non-streaming completion body in place.
+pub fn completion_response(body: &mut Value) {
+    if let Some(choices) = body.get_mut("choices").and_then(|c| c.as_array_mut()) {
+        for choice in choices {
+            if let Some(message) = choice.get_mut("message") {
+                flatten_chunks(message);
+            }
         }
     }
 }
@@ -132,7 +157,7 @@ fn flatten_chunks(obj: &mut Value) -> bool {
 
 /// Rewrite one SSE line: `data:` payloads carrying chunks get normalized,
 /// every other line (comments, `[DONE]`, the trailing newline) is kept.
-pub fn normalize_line(line: &str) -> String {
+fn normalize_line(line: &str) -> String {
     let payload = match line.strip_prefix("data:") {
         Some(rest) => rest,
         None => return line.to_string(),
@@ -201,6 +226,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_transform_defaults_missing_fields_and_preserves_explicit_values() {
+        let mut body = json!({"messages": []});
+        let metadata = json!({"session_id": "session"});
+        request(&mut body, metadata.clone());
+        assert_eq!(body["model"], DEFAULT_MODEL_NAME);
+        assert_eq!(body["temperature"], 1.0);
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["metadata"], metadata);
+
+        let mut body = json!({
+            "model": "custom",
+            "temperature": 0.0,
+            "reasoning_effort": null,
+            "metadata": {"session_id": "client"},
+        });
+        request(&mut body, metadata.clone());
+        assert_eq!(body["model"], "custom");
+        assert_eq!(body["temperature"], 0.0);
+        assert!(body.get("reasoning_effort").unwrap().is_null());
+        assert_eq!(body["metadata"], metadata);
+    }
+
+    #[test]
+    fn request_remaps_max_completion_tokens_when_max_tokens_is_absent() {
+        for (mut body, expected) in [
+            (json!({"max_completion_tokens": 256}), json!(256)),
+            (
+                json!({"max_tokens": 128, "max_completion_tokens": 256}),
+                json!(128),
+            ),
+            (
+                json!({"max_tokens": null, "max_completion_tokens": 256}),
+                Value::Null,
+            ),
+        ] {
+            request(&mut body, json!({}));
+
+            assert_eq!(body.get("max_tokens"), Some(&expected));
+            assert!(body.get("max_completion_tokens").is_none());
+        }
+    }
 
     #[test]
     fn thinking_and_text_chunks_flatten() {
@@ -323,7 +391,7 @@ mod tests {
                 {"type": "text", "text": "answer"}
             ]}, "finish_reason": "stop"}]
         });
-        normalize_completion(&mut body);
+        completion_response(&mut body);
         let message = &body["choices"][0]["message"];
         assert_eq!(message["content"], "answer");
         assert_eq!(message["reasoning_content"], "deep");
@@ -344,7 +412,7 @@ mod tests {
             ]
         });
         let mut completion = json!({"choices": [{"message": assistant}]});
-        normalize_completion(&mut completion);
+        completion_response(&mut completion);
         let mut body = json!({
             "model": "zai-glm-5-3-flash",
             "messages": [
@@ -371,7 +439,7 @@ mod tests {
             ]
         });
 
-        normalize_request(&mut body);
+        replay_reasoning(&mut body);
         assert_eq!(body, expected);
     }
 
@@ -393,7 +461,7 @@ mod tests {
             }
             let mut body = json!({"messages": [message]});
 
-            normalize_request(&mut body);
+            replay_reasoning(&mut body);
             assert_eq!(
                 body["messages"][0],
                 json!({
@@ -422,7 +490,7 @@ mod tests {
                 "reasoning": "alternate"
             }]});
 
-            normalize_request(&mut body);
+            replay_reasoning(&mut body);
             assert_eq!(
                 body["messages"][0],
                 json!({
@@ -448,7 +516,7 @@ mod tests {
             {"role": "assistant", "content": [text], "reasoning": "replayed"}
         ]});
 
-        normalize_request(&mut body);
+        replay_reasoning(&mut body);
         assert_eq!(
             body["messages"],
             json!([
@@ -470,7 +538,7 @@ mod tests {
             {"role": "assistant", "content": null}
         ]});
 
-        normalize_request(&mut body);
+        replay_reasoning(&mut body);
         assert_eq!(
             body["messages"],
             json!([
