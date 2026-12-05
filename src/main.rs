@@ -4,11 +4,12 @@ mod model;
 mod overflow;
 mod python_tls;
 mod sanitize;
+mod session;
 mod transform;
 mod vibe;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -18,6 +19,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::handler::{AppState, build_client};
 use crate::python_tls::PythonTls;
+use crate::session::Sessions;
 use crate::vibe::VibeIdentity;
 
 #[tokio::main]
@@ -49,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let sessions = Sessions::new()?;
 
     let vibe_identity = VibeIdentity::load();
     info!(
@@ -64,7 +67,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         api_base,
         proxy_api_key,
         vibe: vibe_identity,
-        sessions: Mutex::default(),
+        sessions,
+    });
+    let attribution_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        attribution_state
+            .sessions
+            .expire_history_periodically()
+            .await;
     });
 
     info!(

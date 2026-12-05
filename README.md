@@ -13,7 +13,8 @@ Written in Rust with axum and wreq.
   - `Accept: text/event-stream` / `application/json` following the request's `stream` flag, like the mistralai SDK
   - `Accept-Encoding: gzip, deflate, br, zstd` and `Connection: keep-alive`, with Vibe's HTTP/1.1 header casing and order on chat requests
   - Each upstream chat request uses a fresh HTTP client and connection pool, as Vibe does for each completion. The proxy sends `Connection: keep-alive` and then drops that pool when the response finishes or the stream is dropped. Model listing uses a separate pool.
-  - `message_id` stays the same while the number of `user` messages in a session stays the same. A new count gets an `rs-<hex Unix nanoseconds>` ID and `main_call`; follow-ups use `secondary_call`. Override `call_type` with `x-vibe-call-type`.
+  - The proxy uses keyed BLAKE3 on the ordered, sanitized history through the last `user` message. A cache hit reuses the turn ID with `secondary_call`. A new turn gets an `rs-<hex Unix nanoseconds>` ID and `main_call`. If the history through the second-to-last `user` message matches, the proxy moves that entry to the new digest and carries its generated affinity forward. Override `call_type` with `x-vibe-call-type`.
+  - The history cache holds up to 10,000 digests with their turn IDs and generated affinities in memory, with a 15-minute idle timeout and a new random key on each startup. Requests without a `user` message skip history matching. Independent chats with identical prefixes can share a turn ID and, without an explicit session key, an affinity.
   - a missing `model` defaults to `mistral-large-4-0` (vibe 3.2.0's active model)
   - a missing `temperature` defaults to `1.0` on `/v1/chat/completions`
   - a missing `reasoning_effort` defaults to `"high"` on `/v1/chat/completions`
@@ -27,7 +28,7 @@ Written in Rust with axum and wreq.
 - **Supported API routes** are `POST /v1/chat/completions` and `GET /v1/models`, with aliases at `/chat/completions` and `/models`. Health checks are served locally at `/`, `/health`, and `/healthz`. Unknown paths return `404` and unsupported methods on known paths return `405`.
 - **`/v1/models`** keeps the entries from Mistral's `GET /v1/models` whose IDs appear in `GET /v1/model-catalog?surface=vibe-code`. Matching entries retain their full metadata and original order. If the catalog is unavailable, the proxy returns `502`.
 - **Chat model IDs** are sent to Mistral as supplied.
-- **`x-affinity`**: the proxy uses the first available session key from `x-affinity`, `x-opencode-session-id`, or a nonblank `prompt_cache_key` string in the chat request body that can be sent as a header value. It uses the same key for upstream affinity and `metadata.session_id`, and remembers the latest turn for up to 10,000 sessions. Requests without a session key get a fresh affinity ID.
+- **`x-affinity`**: the proxy uses the first available session key from `x-affinity`, `x-opencode-session-id`, or a nonblank `prompt_cache_key` string in the chat request body that can be sent as a header value. For requests without a session key, the proxy reuses the generated affinity found by history matching or generates a fresh one. The upstream `x-affinity` header and `metadata.session_id` carry the same value.
 - **Context-overflow rewriting**: upstream `400` responses of the form `Prompt N > M maximum context length` are rewritten into the common `context_length_exceeded` form, so clients (e.g. OpenCode) recognize them and can compact + retry.
 
 ## Why mimic Vibe? (API pricing update)

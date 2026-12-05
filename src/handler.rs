@@ -6,10 +6,8 @@
 //! - Forwards x-affinity header (or uses a generated session ID) for Mistral's prompt cache
 //! - Rewrites Mistral's context overflow errors to OpenCode-compatible format
 
-use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
@@ -17,14 +15,13 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
-use lru::LruCache;
 use serde_json::Value;
 use tracing::{info, warn};
-use uuid::Uuid;
 
 use crate::key;
 use crate::overflow::rewrite_overflow_response;
 use crate::python_tls::PythonTls;
+use crate::session::{self, AFFINITY_HEADER, Sessions};
 use crate::vibe::{self, VibeIdentity};
 use crate::{sanitize, transform};
 
@@ -33,17 +30,6 @@ const ALLOWED_CLIENT_HEADERS: [HeaderName; 2] = [header::CONTENT_TYPE, header::C
 
 /// Response headers never relayed downstream.
 const RESP_DROP_HEADERS: [&str; 2] = ["content-length", "transfer-encoding"];
-
-/// Header name for session affinity
-const AFFINITY_HEADER: &str = "x-affinity";
-
-/// Header name for OpenCode session ID
-const SESSION_ID_HEADER: &str = "x-opencode-session-id";
-
-/// Per-request override of vibe's call attribution (`x-vibe-call-type`).
-const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
-
-const SESSION_CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 pub struct AppState {
     /// Shared client for upstream requests.
@@ -56,56 +42,22 @@ pub struct AppState {
     pub proxy_api_key: Option<String>,
     /// The vibe fingerprint stamped onto forwarded requests.
     pub vibe: VibeIdentity,
-    pub sessions: Mutex<Sessions>,
+    pub sessions: Sessions,
 }
 
-pub struct Sessions(LruCache<String, Turn>);
+fn prepare_chat(state: &AppState, headers: &HeaderMap, body: &mut Value) -> String {
+    let key = session::session_key(headers, body).map(str::to_owned);
+    // Reserve the metadata field's wire position before sanitization orders the request.
+    transform::request(body, Value::Null);
+    sanitize::request(body);
 
-struct Turn {
-    user_count: usize,
-    timestamp: u128,
-}
-
-impl Default for Sessions {
-    fn default() -> Self {
-        Self(LruCache::new(SESSION_CAPACITY))
-    }
-}
-
-impl Sessions {
-    fn attribution(&mut self, key: Option<&str>, user_count: usize) -> (u128, &'static str) {
-        let previous = key.and_then(|key| self.0.get(key));
-        if let Some(turn) = previous.filter(|turn| turn.user_count == user_count) {
-            return (turn.timestamp, "secondary_call");
-        }
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let timestamp = previous.map_or(nanos, |turn| nanos.max(turn.timestamp + 1));
-        if let Some(key) = key {
-            self.0.put(
-                key.to_owned(),
-                Turn {
-                    user_count,
-                    timestamp,
-                },
-            );
-        }
-        (timestamp, "main_call")
-    }
-}
-
-fn session_key<'a>(headers: &'a HeaderMap, chat: &'a Value) -> Option<&'a str> {
-    [AFFINITY_HEADER, SESSION_ID_HEADER]
-        .into_iter()
-        .filter_map(|name| headers.get(name)?.to_str().ok())
-        .find(|value| !value.trim().is_empty())
-        .or_else(|| {
-            let key = chat.get("prompt_cache_key")?.as_str()?;
-            (!key.trim().is_empty() && HeaderValue::from_str(key).is_ok()).then_some(key)
-        })
+    let attribution = state.sessions.attribute(key, headers, body);
+    body["metadata"] = state.vibe.request_metadata(
+        &attribution.affinity,
+        attribution.call_type,
+        &attribution.message_id,
+    );
+    attribution.affinity
 }
 
 pub(crate) fn openai_error(status: StatusCode, message: String, err_type: &str) -> Response {
@@ -179,39 +131,9 @@ async fn forward_chat(
         url.push_str(q);
     }
 
-    // Session affinity, shared by the x-affinity header and the body's
-    // metadata.session_id, exactly like vibe routes one session's requests.
-    let downstream_key = session_key(&headers, &body);
-    let affinity_value = downstream_key
-        .map(str::to_owned)
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let user_count = body
-        .get("messages")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
-        .count();
-    let (timestamp, default_call_type) = state
-        .sessions
-        .lock()
-        .unwrap()
-        .attribution(downstream_key, user_count);
-    let call_type = headers
-        .get(CALL_TYPE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_call_type);
-    let message_id = format!("rs-{timestamp:x}");
-
     let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
     let stream_requested = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let metadata = state
-        .vibe
-        .request_metadata(&affinity_value, call_type, &message_id);
-    transform::request(&mut body, metadata);
-    sanitize::request(&mut body);
+    let affinity_value = prepare_chat(state, &headers, &mut body);
     let body = match vibe::encode_chat_request(&body) {
         Ok(body) => body,
         Err(error) => {
@@ -452,6 +374,7 @@ pub(crate) fn client_builder(timeout: Duration) -> wreq::ClientBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -483,37 +406,78 @@ mod tests {
     }
 
     #[test]
-    fn chat_session_key_falls_back_to_prompt_cache_key() {
+    fn keyless_chat_matches_the_sanitized_history_through_the_last_user() {
+        let state = AppState {
+            client: build_client(Duration::from_secs(5)),
+            python_tls: None,
+            upstream_timeout: Duration::from_secs(5),
+            api_base: String::new(),
+            proxy_api_key: None,
+            vibe: VibeIdentity::load(),
+            sessions: Sessions::new().unwrap(),
+        };
         let mut headers = HeaderMap::new();
-        let key = "codex-session-42";
-        let body = serde_json::json!({"prompt_cache_key": key});
-        assert_eq!(session_key(&headers, &body), Some(key));
-        assert_eq!(session_key(&headers, &serde_json::json!({})), None);
-        for invalid in ["", " ", "invalid\nkey"] {
-            let body = serde_json::json!({"prompt_cache_key": invalid});
-            assert_eq!(session_key(&headers, &body), None);
-        }
+        let mut first = json!({"messages": [
+            {"role": "system", "content": "instructions"},
+            {"role": "user", "content": "continue", "name": "ignored"}
+        ]});
+        let first_affinity = prepare_chat(&state, &headers, &mut first);
+        let first_metadata = &first["metadata"];
+        assert_eq!(first_metadata["call_type"], "main_call");
+        assert_eq!(first_metadata["session_id"], first_affinity);
 
-        headers.insert(SESSION_ID_HEADER, HeaderValue::from_static("opencode"));
-        assert_eq!(session_key(&headers, &body), Some("opencode"));
-        headers.insert(AFFINITY_HEADER, HeaderValue::from_static("affinity"));
-        assert_eq!(session_key(&headers, &body), Some("affinity"));
-    }
+        let mut followup = json!({"tools": [], "messages": [
+            {"content": "instructions", "role": "system"},
+            {"content": "continue", "role": "user"},
+            {"role": "assistant", "tool_calls": [{"id": "lookup-1"}]},
+            {"role": "tool", "tool_call_id": "lookup-1", "content": "done"}
+        ]});
+        let followup_affinity = prepare_chat(&state, &headers, &mut followup);
+        assert_eq!(followup_affinity, first_affinity);
+        assert_eq!(followup["metadata"]["session_id"], followup_affinity);
+        assert_eq!(
+            followup["metadata"]["message_id"],
+            first_metadata["message_id"]
+        );
+        assert_eq!(followup["metadata"]["call_type"], "secondary_call");
 
-    #[test]
-    fn session_reuses_the_id_until_the_user_count_changes() {
-        let mut sessions = Sessions::default();
-        let key = Some("session");
-        let (first, call_type) = sessions.attribution(key, 1);
-        assert_eq!(call_type, "main_call");
-        assert_eq!(sessions.attribution(key, 1), (first, "secondary_call"));
+        let mut next = followup.clone();
+        next["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "continue"}));
+        let next_affinity = prepare_chat(&state, &headers, &mut next);
+        assert_eq!(next_affinity, first_affinity);
+        assert_eq!(next["metadata"]["session_id"], next_affinity);
+        assert_ne!(next["metadata"]["message_id"], first_metadata["message_id"]);
+        assert_eq!(next["metadata"]["call_type"], "main_call");
+        let next_id = next["metadata"]["message_id"].clone();
 
-        let (second, call_type) = sessions.attribution(key, 2);
-        assert!(second > first);
-        assert_eq!(call_type, "main_call");
-        let (after_rewind, call_type) = sessions.attribution(key, 1);
-        assert!(after_rewind > second);
-        assert_eq!(call_type, "main_call");
+        let mut edited = first.clone();
+        edited["messages"][0]["content"] = json!("different instructions");
+        let edited_affinity = prepare_chat(&state, &headers, &mut edited);
+        assert_ne!(edited_affinity, first_affinity);
+        assert_ne!(
+            edited["metadata"]["message_id"],
+            first_metadata["message_id"]
+        );
+        assert_eq!(edited["metadata"]["call_type"], "main_call");
+
+        headers.insert("x-vibe-call-type", HeaderValue::from_static("custom_call"));
+        assert_eq!(prepare_chat(&state, &headers, &mut next), next_affinity);
+        assert_eq!(next["metadata"]["message_id"], next_id);
+        assert_eq!(next["metadata"]["call_type"], "custom_call");
+
+        let mut keyed = next.clone();
+        keyed["prompt_cache_key"] = json!("explicit-session");
+        assert_eq!(
+            prepare_chat(&state, &HeaderMap::new(), &mut keyed),
+            "explicit-session"
+        );
+        assert_eq!(keyed["metadata"]["session_id"], "explicit-session");
+        assert_eq!(keyed["metadata"]["call_type"], "secondary_call");
+        assert_eq!(keyed["metadata"]["message_id"], next_id);
+        assert!(keyed.get("prompt_cache_key").is_none());
     }
 
     #[tokio::test]

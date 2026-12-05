@@ -195,13 +195,12 @@ fn model_list_request(client: &wreq::Client, url: &str, key: &str) -> wreq::Requ
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     use crate::handler::build_client;
+    use crate::session::Sessions;
     use crate::vibe::VibeIdentity;
 
     #[tokio::test]
@@ -215,7 +214,7 @@ mod tests {
             api_base: format!("http://{host}/v1"),
             proxy_api_key: None,
             vibe: VibeIdentity::load(),
-            sessions: Mutex::default(),
+            sessions: Sessions::new().unwrap(),
         };
         let first_model = serde_json::json!({
             "id": "upstream-model",
