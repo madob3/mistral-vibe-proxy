@@ -32,9 +32,12 @@ impl PythonTls {
         if std::env::var("VIBE_PROXY_PYTHON_TLS").is_ok_and(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
+                "1" | "true" | "yes" | "on"
             )
         }) {
+            // Only on when explicitly enabled
+        } else {
+            // Default off
             return None;
         }
 
