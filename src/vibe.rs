@@ -30,6 +30,7 @@ use serde_json::{Map, Serializer, Value, ser::Formatter};
 use wreq::header::OrigHeaderMap;
 
 pub const HTTPX_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
+pub const HTTPX_USER_AGENT: &str = "python-httpx2/2.16.0";
 
 pub fn chat_header_order() -> OrigHeaderMap {
     let mut header_order = OrigHeaderMap::new();

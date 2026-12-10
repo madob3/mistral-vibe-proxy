@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 /// The model ID Vibe uses by default.
 const DEFAULT_MODEL_NAME: &str = "mistral-large-4-0";
 
-/// Apply defaults, translate client fields, and attach the proxy's request metadata.
-pub fn request(body: &mut Value, metadata: Value) {
+/// Apply defaults, translate client fields, and set or remove request metadata.
+pub fn request(body: &mut Value, metadata: Option<Value>) {
     let Some(object) = body.as_object_mut() else {
         return;
     };
@@ -38,7 +38,11 @@ pub fn request(body: &mut Value, metadata: Value) {
     if let Some(limit) = object.shift_remove("max_completion_tokens") {
         object.entry("max_tokens").or_insert(limit);
     }
-    object.insert("metadata".into(), metadata);
+    if let Some(metadata) = metadata {
+        object.insert("metadata".into(), metadata);
+    } else {
+        object.shift_remove("metadata");
+    }
 
     replay_reasoning(body);
 }
@@ -231,7 +235,7 @@ mod tests {
     fn chat_transform_defaults_missing_fields_and_preserves_explicit_values() {
         let mut body = json!({"messages": []});
         let metadata = json!({"session_id": "session"});
-        request(&mut body, metadata.clone());
+        request(&mut body, Some(metadata.clone()));
         assert_eq!(body["model"], DEFAULT_MODEL_NAME);
         assert_eq!(body["temperature"], 1.0);
         assert_eq!(body["reasoning_effort"], "high");
@@ -243,7 +247,7 @@ mod tests {
             "reasoning_effort": null,
             "metadata": {"session_id": "client"},
         });
-        request(&mut body, metadata.clone());
+        request(&mut body, Some(metadata.clone()));
         assert_eq!(body["model"], "custom");
         assert_eq!(body["temperature"], 0.0);
         assert!(body.get("reasoning_effort").unwrap().is_null());
@@ -263,7 +267,7 @@ mod tests {
                 Value::Null,
             ),
         ] {
-            request(&mut body, json!({}));
+            request(&mut body, Some(json!({})));
 
             assert_eq!(body.get("max_tokens"), Some(&expected));
             assert!(body.get("max_completion_tokens").is_none());

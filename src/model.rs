@@ -15,10 +15,25 @@ use wreq::header::OrigHeaderMap;
 use crate::handler::{AppState, check_auth, openai_error};
 use crate::key;
 use crate::python_tls::PythonTls;
-use crate::vibe::HTTPX_ACCEPT_ENCODING;
+use crate::vibe::{HTTPX_ACCEPT_ENCODING, HTTPX_USER_AGENT};
 
 pub async fn models_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
+    handle_models(&state, &headers, true).await
+}
+
+pub async fn novibe_models_route(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    handle_models(&state, &headers, false).await
+}
+
+async fn handle_models(
+    state: &AppState,
+    headers: &HeaderMap,
+    filter_vibe_catalog: bool,
+) -> Response {
+    if let Err(resp) = check_auth(state, headers) {
         return *resp;
     }
     let Some(key) = key::resolve_api_key() else {
@@ -28,10 +43,10 @@ pub async fn models_route(State(state): State<Arc<AppState>>, headers: HeaderMap
             "server_error",
         );
     };
-    forward_models(&state, &key).await
+    forward_models(state, &key, filter_vibe_catalog).await
 }
 
-async fn forward_models(state: &AppState, key: &str) -> Response {
+async fn forward_models(state: &AppState, key: &str, filter_vibe_catalog: bool) -> Response {
     let url = format!("{}/models", state.api_base);
     let request = model_list_request(&state.client, &url, key);
     let models_response = async {
@@ -41,7 +56,14 @@ async fn forward_models(state: &AppState, key: &str) -> Response {
         let body = response.bytes().await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((status, headers, body))
     };
-    let (upstream, catalog_ids) = tokio::join!(models_response, fetch_catalog_ids(state, key));
+    let catalog_response = async {
+        if filter_vibe_catalog {
+            Some(fetch_catalog_ids(state, key).await)
+        } else {
+            None
+        }
+    };
+    let (upstream, catalog_ids) = tokio::join!(models_response, catalog_response);
     let (status, mut headers, body) = match upstream {
         Ok(parts) => parts,
         Err(error) => {
@@ -82,6 +104,9 @@ async fn forward_models(state: &AppState, key: &str) -> Response {
         return (status, headers, body).into_response();
     }
 
+    let Some(catalog_ids) = catalog_ids else {
+        return (status, headers, body).into_response();
+    };
     let catalog_ids = match catalog_ids {
         Ok(ids) => ids,
         Err(error) => {
@@ -189,7 +214,7 @@ fn model_list_request(client: &wreq::Client, url: &str, key: &str) -> wreq::Requ
         .header(header::ACCEPT, "*/*")
         .header(header::ACCEPT_ENCODING, HTTPX_ACCEPT_ENCODING)
         .header(header::CONNECTION, "keep-alive")
-        .header(header::USER_AGENT, "python-httpx2/2.16.0")
+        .header(header::USER_AGENT, HTTPX_USER_AGENT)
         .bearer_auth(key)
 }
 
@@ -204,7 +229,7 @@ mod tests {
     use crate::vibe::VibeIdentity;
 
     #[tokio::test]
-    async fn model_list_filters_by_catalog_and_preserves_matching_metadata() {
+    async fn model_list_filters_by_catalog_only_in_vibe_mode() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = listener.local_addr().unwrap();
         let state = AppState {
@@ -215,6 +240,7 @@ mod tests {
             proxy_api_key: None,
             vibe: VibeIdentity::load(),
             sessions: Sessions::new().unwrap(),
+            novibe_sessions: Sessions::new().unwrap(),
         };
         let first_model = serde_json::json!({
             "id": "upstream-model",
@@ -230,9 +256,9 @@ mod tests {
         .to_string();
         let catalog_body =
             r#"{"models":[{"id":"second-model"},{"id":"catalog-only"},{"id":"upstream-model"}]}"#;
-        let capture = async {
+        let capture = async |expected_requests| {
             let mut paths = HashSet::new();
-            for _ in 0..2 {
+            for _ in 0..expected_requests {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut head = String::new();
@@ -270,10 +296,11 @@ mod tests {
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
+            paths
         };
 
-        let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(forward_models(&state, "upstream-key"), capture)
+        let (response, _) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(forward_models(&state, "upstream-key", true), capture(2))
         })
         .await
         .unwrap();
@@ -294,5 +321,19 @@ mod tests {
                 "extra": "preserved",
             })
         );
+
+        let (response, paths) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(forward_models(&state, "upstream-key", false), capture(1))
+        })
+        .await
+        .unwrap();
+        assert_eq!(paths, HashSet::from(["GET /v1/models HTTP/1.1".to_owned()]));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::ETAG], "\"unfiltered\"");
+        assert!(!response.headers().contains_key("x-hop-only"));
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), models_body.as_bytes());
     }
 }

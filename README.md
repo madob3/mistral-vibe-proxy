@@ -51,6 +51,11 @@ cargo build --release
 ```
 
 Then point any OpenAI-compatible client at `http://127.0.0.1:6933/v1`.
+To omit Vibe billing attribution from chat requests, use
+`http://127.0.0.1:6933/novibe/v1`. Chats on this prefix omit the top-level
+`metadata` field and use `python-httpx2/2.16.0` as the user agent.
+They use the same `x-affinity` rules with a separate session cache.
+Model discovery under the prefix returns Mistral's full model list without querying the Vibe catalog.
 
 ```sh
 curl http://127.0.0.1:6933/v1/chat/completions \

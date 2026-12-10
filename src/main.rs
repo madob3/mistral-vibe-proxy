@@ -51,8 +51,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let sessions = Sessions::new()?;
-
     let vibe_identity = VibeIdentity::load();
     info!(
         "vibe identity: {} (entrypoint: {}, client: {})",
@@ -67,14 +65,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         api_base,
         proxy_api_key,
         vibe: vibe_identity,
-        sessions,
+        sessions: Sessions::new()?,
+        novibe_sessions: Sessions::new()?,
     });
     let attribution_state = Arc::clone(&state);
     tokio::spawn(async move {
-        attribution_state
-            .sessions
-            .expire_history_periodically()
-            .await;
+        tokio::join!(
+            attribution_state.sessions.expire_history_periodically(),
+            attribution_state
+                .novibe_sessions
+                .expire_history_periodically(),
+        );
     });
 
     info!(
@@ -98,6 +99,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/models", get(model::models_route))
         .route("/v1/chat/completions", post(handler::chat_completions))
         .route("/chat/completions", post(handler::chat_completions))
+        .nest(
+            "/novibe",
+            Router::new()
+                .route("/v1/models", get(model::novibe_models_route))
+                .route("/models", get(model::novibe_models_route))
+                .route(
+                    "/v1/chat/completions",
+                    post(handler::novibe_chat_completions),
+                )
+                .route("/chat/completions", post(handler::novibe_chat_completions)),
+        )
         .with_state(state);
 
     let addr: SocketAddr = format!("{host}:{port}").parse()?;

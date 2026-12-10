@@ -43,20 +43,33 @@ pub struct AppState {
     /// The vibe fingerprint stamped onto forwarded requests.
     pub vibe: VibeIdentity,
     pub sessions: Sessions,
+    pub novibe_sessions: Sessions,
 }
 
-fn prepare_chat(state: &AppState, headers: &HeaderMap, body: &mut Value) -> String {
+#[derive(Clone, Copy)]
+enum ChatMode {
+    Vibe,
+    NoVibe,
+}
+
+fn prepare_chat(state: &AppState, mode: ChatMode, headers: &HeaderMap, body: &mut Value) -> String {
     let key = session::session_key(headers, body).map(str::to_owned);
-    // Reserve the metadata field's wire position before sanitization orders the request.
-    transform::request(body, Value::Null);
+    let (sessions, metadata) = match mode {
+        // Reserve the metadata field's wire position before sanitization orders the request.
+        ChatMode::Vibe => (&state.sessions, Some(Value::Null)),
+        ChatMode::NoVibe => (&state.novibe_sessions, None),
+    };
+    transform::request(body, metadata);
     sanitize::request(body);
 
-    let attribution = state.sessions.attribute(key, headers, body);
-    body["metadata"] = state.vibe.request_metadata(
-        &attribution.affinity,
-        attribution.call_type,
-        &attribution.message_id,
-    );
+    let attribution = sessions.attribute(key, headers, body);
+    if let ChatMode::Vibe = mode {
+        body["metadata"] = state.vibe.request_metadata(
+            &attribution.affinity,
+            attribution.call_type,
+            &attribution.message_id,
+        );
+    }
     attribution.affinity
 }
 
@@ -100,6 +113,7 @@ pub async fn health() -> impl IntoResponse {
 
 async fn forward_chat(
     state: &AppState,
+    mode: ChatMode,
     query: Option<&str>,
     headers: HeaderMap,
     body: axum::body::Bytes,
@@ -133,7 +147,7 @@ async fn forward_chat(
 
     let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
     let stream_requested = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let affinity_value = prepare_chat(state, &headers, &mut body);
+    let affinity_value = prepare_chat(state, mode, &headers, &mut body);
     let body = match vibe::encode_chat_request(&body) {
         Ok(body) => body,
         Err(error) => {
@@ -155,9 +169,13 @@ async fn forward_chat(
     // Vibe opens a new client for each completion, even with HTTP keep-alive.
     let chat_client = build_client(state.upstream_timeout);
     let request = chat_client.post(&url).bearer_auth(&key);
+    let user_agent = match mode {
+        ChatMode::Vibe => state.vibe.user_agent(),
+        ChatMode::NoVibe => vibe::HTTPX_USER_AGENT.to_owned(),
+    };
     let request = sanitize_request_headers(request, &headers)
         .header(AFFINITY_HEADER, &affinity_value)
-        .header(header::USER_AGENT, state.vibe.user_agent());
+        .header(header::USER_AGENT, user_agent);
     let request = chat_request(request, &headers, stream_requested);
 
     let upstream_resp = match PythonTls::send(state.python_tls.as_ref(), request.body(body)).await {
@@ -335,6 +353,17 @@ pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
 ) -> Response {
+    handle_chat(&state, ChatMode::Vibe, req).await
+}
+
+pub async fn novibe_chat_completions(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+) -> Response {
+    handle_chat(&state, ChatMode::NoVibe, req).await
+}
+
+async fn handle_chat(state: &AppState, mode: ChatMode, req: axum::extract::Request) -> Response {
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(b) => b,
@@ -346,7 +375,7 @@ pub async fn chat_completions(
             );
         }
     };
-    forward_chat(&state, parts.uri.query(), parts.headers, bytes).await
+    forward_chat(state, mode, parts.uri.query(), parts.headers, bytes).await
 }
 
 pub fn build_client(timeout: Duration) -> wreq::Client {
@@ -394,7 +423,7 @@ mod tests {
         )
         .unwrap();
         let metadata = body["metadata"].clone();
-        transform::request(&mut body, metadata);
+        transform::request(&mut body, Some(metadata));
         sanitize::request(&mut body);
         let bytes = vibe::encode_chat_request(&body).unwrap();
 
@@ -415,13 +444,14 @@ mod tests {
             proxy_api_key: None,
             vibe: VibeIdentity::load(),
             sessions: Sessions::new().unwrap(),
+            novibe_sessions: Sessions::new().unwrap(),
         };
         let mut headers = HeaderMap::new();
         let mut first = json!({"messages": [
             {"role": "system", "content": "instructions"},
             {"role": "user", "content": "continue", "name": "ignored"}
         ]});
-        let first_affinity = prepare_chat(&state, &headers, &mut first);
+        let first_affinity = prepare_chat(&state, ChatMode::Vibe, &headers, &mut first);
         let first_metadata = &first["metadata"];
         assert_eq!(first_metadata["call_type"], "main_call");
         assert_eq!(first_metadata["session_id"], first_affinity);
@@ -432,7 +462,7 @@ mod tests {
             {"role": "assistant", "tool_calls": [{"id": "lookup-1"}]},
             {"role": "tool", "tool_call_id": "lookup-1", "content": "done"}
         ]});
-        let followup_affinity = prepare_chat(&state, &headers, &mut followup);
+        let followup_affinity = prepare_chat(&state, ChatMode::Vibe, &headers, &mut followup);
         assert_eq!(followup_affinity, first_affinity);
         assert_eq!(followup["metadata"]["session_id"], followup_affinity);
         assert_eq!(
@@ -446,7 +476,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"role": "user", "content": "continue"}));
-        let next_affinity = prepare_chat(&state, &headers, &mut next);
+        let next_affinity = prepare_chat(&state, ChatMode::Vibe, &headers, &mut next);
         assert_eq!(next_affinity, first_affinity);
         assert_eq!(next["metadata"]["session_id"], next_affinity);
         assert_ne!(next["metadata"]["message_id"], first_metadata["message_id"]);
@@ -455,7 +485,7 @@ mod tests {
 
         let mut edited = first.clone();
         edited["messages"][0]["content"] = json!("different instructions");
-        let edited_affinity = prepare_chat(&state, &headers, &mut edited);
+        let edited_affinity = prepare_chat(&state, ChatMode::Vibe, &headers, &mut edited);
         assert_ne!(edited_affinity, first_affinity);
         assert_ne!(
             edited["metadata"]["message_id"],
@@ -464,20 +494,68 @@ mod tests {
         assert_eq!(edited["metadata"]["call_type"], "main_call");
 
         headers.insert("x-vibe-call-type", HeaderValue::from_static("custom_call"));
-        assert_eq!(prepare_chat(&state, &headers, &mut next), next_affinity);
+        assert_eq!(
+            prepare_chat(&state, ChatMode::Vibe, &headers, &mut next),
+            next_affinity
+        );
         assert_eq!(next["metadata"]["message_id"], next_id);
         assert_eq!(next["metadata"]["call_type"], "custom_call");
 
         let mut keyed = next.clone();
         keyed["prompt_cache_key"] = json!("explicit-session");
         assert_eq!(
-            prepare_chat(&state, &HeaderMap::new(), &mut keyed),
+            prepare_chat(&state, ChatMode::Vibe, &HeaderMap::new(), &mut keyed),
             "explicit-session"
         );
         assert_eq!(keyed["metadata"]["session_id"], "explicit-session");
         assert_eq!(keyed["metadata"]["call_type"], "secondary_call");
         assert_eq!(keyed["metadata"]["message_id"], next_id);
         assert!(keyed.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn novibe_chat_strips_metadata_and_tracks_history_separately() {
+        let state = AppState {
+            client: build_client(Duration::from_secs(5)),
+            python_tls: None,
+            upstream_timeout: Duration::from_secs(5),
+            api_base: String::new(),
+            proxy_api_key: None,
+            vibe: VibeIdentity::load(),
+            sessions: Sessions::new().unwrap(),
+            novibe_sessions: Sessions::new().unwrap(),
+        };
+        let headers = HeaderMap::new();
+        let mut vibe = json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "metadata": {"client_name": "example"}
+        });
+        let mut novibe = vibe.clone();
+        let vibe_affinity = prepare_chat(&state, ChatMode::Vibe, &headers, &mut vibe);
+        let novibe_affinity = prepare_chat(&state, ChatMode::NoVibe, &headers, &mut novibe);
+        assert_ne!(vibe_affinity, novibe_affinity);
+        assert!(novibe.get("metadata").is_none());
+
+        novibe["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "continue"}));
+        assert_eq!(
+            prepare_chat(&state, ChatMode::NoVibe, &headers, &mut novibe),
+            novibe_affinity
+        );
+        assert_eq!(
+            prepare_chat(&state, ChatMode::Vibe, &headers, &mut vibe),
+            vibe_affinity
+        );
+
+        novibe["prompt_cache_key"] = json!("explicit-session");
+        assert_eq!(
+            prepare_chat(&state, ChatMode::NoVibe, &headers, &mut novibe),
+            "explicit-session"
+        );
+        assert!(novibe.get("metadata").is_none());
+        assert!(novibe.get("prompt_cache_key").is_none());
     }
 
     #[tokio::test]
