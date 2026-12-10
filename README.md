@@ -76,6 +76,7 @@ curl http://127.0.0.1:6933/v1/chat/completions \
 | `VIBE_PROXY_ENTRYPOINT` | `cli` | `metadata.agent_entrypoint` (`cli`, `programmatic`, `acp`, `desktop`) |
 | `VIBE_PROXY_CLIENT_NAME` | `vibe_rs` | `metadata.client_name` (interactive CLI); `vibe_programmatic` in headless runs |
 | `VIBE_HOME` | `~/.vibe` | Vibe directory containing `.env` |
+| `VIBE_PROXY_PYTHON_TLS` | unset (disabled) | If set to `true`, starts a Python server to terminate TLS, minimizing TLS fingerprint. |
 | `MISTRAL_API_KEY` | unset | Overrides keyring/dotenv resolution |
 
 ## Credits
