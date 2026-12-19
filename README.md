@@ -7,16 +7,16 @@ Written in Rust with axum and wreq.
 ## What it does
 
 - **Vibe mimicry**: chat completions use Vibe's request headers and metadata:
-  - `user-agent: mistral-client-python/Mistral-Vibe/<version>` (default `3.2.0`)
+  - `user-agent: mistral-client-python/Mistral-Vibe/<version>` (default `3.2.7`)
   - `x-affinity: <session id>`, shared with the request's `metadata.session_id` for prompt-cache routing
   - a Vibe `metadata` block on `/v1/chat/completions` (`os`, `arch`, `os_version`, `version`, `session_id`, `call_type`, `call_source`, `host_kind`, `message_id`, `agent_entrypoint`, `agent_version`, `client_name`, `client_version`, `terminal_emulator`), mirroring `vibe/core/telemetry/build_metadata.py`
   - `Accept: text/event-stream` / `application/json` following the request's `stream` flag, like the mistralai SDK
   - `Accept-Encoding: gzip, deflate, br, zstd` and `Connection: keep-alive`, with Vibe's HTTP/1.1 header casing and order on chat requests
-  - Each upstream chat request uses a fresh HTTP client and connection pool, as Vibe does for each completion. The proxy sends `Connection: keep-alive` and then drops that pool when the response finishes or the stream is dropped. Model listing uses a separate pool.
+  - Upstream chat requests borrow from a shared client pool, as Vibe does since 3.2.1. The proxy sends `Connection: keep-alive` and keeps pooled connections for up to 30 seconds, with TCP keepalive probing after 30 seconds, in 10-second intervals, up to 3 probes. Model listing uses a separate pool.
   - The proxy uses keyed BLAKE3 on the ordered, sanitized history through the last `user` message. A cache hit reuses the turn ID with `secondary_call`. A new turn gets an `rs-<hex Unix nanoseconds>` ID and `main_call`. If the history through the second-to-last `user` message matches, the proxy moves that entry to the new digest and carries its generated affinity forward. Override `call_type` with `x-vibe-call-type`.
   - The history cache holds up to 10,000 digests with their turn IDs and generated affinities in memory, with a 15-minute idle timeout and a new random key on each startup. Requests without a `user` message skip history matching. Independent chats with identical prefixes can share a turn ID and, without an explicit session key, an affinity.
-  - a missing `model` defaults to `mistral-large-4-0` (vibe 3.2.0's active model)
-  - a missing `temperature` defaults to `1.0` on `/v1/chat/completions`
+  - a missing `model` defaults to `mistral-large-4-0` (vibe 3.2.7's active model)
+  - a missing `temperature` defaults to `1.0` on `/v1/chat/completions`, except for `mistral-large-4` and `mistral-large-4-0`, which pick their own sampling since vibe 3.2.5 and send neither `temperature` nor `top_p`
   - a missing `reasoning_effort` defaults to `"high"` on `/v1/chat/completions`
   - `max_completion_tokens` supplies `max_tokens` when the client omits `max_tokens`
 - **Request header allowlist**. The proxy copies only `Content-Type` and `Content-Encoding` from client requests. It sets upstream authentication from Vibe's key and applies the affinity and request metadata rules above.
@@ -72,11 +72,10 @@ curl http://127.0.0.1:6933/v1/chat/completions \
 | `VIBE_PROXY_API_BASE` | `https://api.mistral.ai/v1` | Upstream base URL |
 | `VIBE_PROXY_TIMEOUT` | `600` | Upstream timeout (seconds) |
 | `VIBE_PROXY_API_KEY` | unset | If set, clients must present this key (`Authorization: Bearer` or `x-api-key`) |
-| `VIBE_PROXY_VIBE_VERSION` | `3.2.0` | Vibe version reported in the `Mistral-Vibe/<v>` user-agent |
+| `VIBE_PROXY_VIBE_VERSION` | `3.2.7` | Vibe version reported in the `Mistral-Vibe/<v>` user-agent |
 | `VIBE_PROXY_ENTRYPOINT` | `cli` | `metadata.agent_entrypoint` (`cli`, `programmatic`, `acp`, `desktop`) |
 | `VIBE_PROXY_CLIENT_NAME` | `vibe_rs` | `metadata.client_name` (interactive CLI); `vibe_programmatic` in headless runs |
 | `VIBE_HOME` | `~/.vibe` | Vibe directory containing `.env` |
-| `VIBE_PROXY_PYTHON_TLS` | unset (disabled) | If set to `true`, starts a Python server to terminate TLS, minimizing TLS fingerprint. |
 | `MISTRAL_API_KEY` | unset | Overrides keyring/dotenv resolution |
 
 ## Credits

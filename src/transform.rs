@@ -21,6 +21,23 @@ use serde_json::{Value, json};
 /// The model ID Vibe uses by default.
 const DEFAULT_MODEL_NAME: &str = "mistral-large-4-0";
 
+/// Whether Vibe picks the model's own sampling for this model ID.
+///
+/// `mistral-large-4` and `mistral-large-4-0` set
+/// `picks_own_sampling` in Vibe 3.2.5's model table, so the harness sends
+/// neither `temperature` nor `top_p` for them. Matching the known-model
+/// lookup, a provider prefix before the last `/` is ignored and the bare
+/// name is matched case-insensitively.
+fn picks_own_sampling(model: Option<&str>) -> bool {
+    let Some(name) = model.and_then(|model| model.rsplit('/').next()) else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "mistral-large-4" | "mistral-large-4-0"
+    )
+}
+
 /// Apply defaults, translate client fields, and set or remove request metadata.
 pub fn request(body: &mut Value, metadata: Option<Value>) {
     let Some(object) = body.as_object_mut() else {
@@ -29,9 +46,17 @@ pub fn request(body: &mut Value, metadata: Option<Value>) {
     if !object.get("model").is_some_and(Value::is_string) {
         object.insert("model".into(), Value::from(DEFAULT_MODEL_NAME));
     }
-    object
-        .entry("temperature")
-        .or_insert_with(|| Value::from(1.0));
+    // `metadata.is_some()` marks vibe mode, where the proxy stamps Vibe's
+    // metadata block. Novibe requests keep the client's sampling as given,
+    // with the temperature default below.
+    if metadata.is_some() && picks_own_sampling(object.get("model").and_then(Value::as_str)) {
+        object.shift_remove("temperature");
+        object.shift_remove("top_p");
+    } else {
+        object
+            .entry("temperature")
+            .or_insert_with(|| Value::from(1.0));
+    }
     object
         .entry("reasoning_effort")
         .or_insert_with(|| Value::from("high"));
@@ -237,7 +262,9 @@ mod tests {
         let metadata = json!({"session_id": "session"});
         request(&mut body, Some(metadata.clone()));
         assert_eq!(body["model"], DEFAULT_MODEL_NAME);
-        assert_eq!(body["temperature"], 1.0);
+        // The default model picks its own sampling since vibe 3.2.5.
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
         assert_eq!(body["reasoning_effort"], "high");
         assert_eq!(body["metadata"], metadata);
 
@@ -252,6 +279,47 @@ mod tests {
         assert_eq!(body["temperature"], 0.0);
         assert!(body.get("reasoning_effort").unwrap().is_null());
         assert_eq!(body["metadata"], metadata);
+    }
+
+    #[test]
+    fn vibe_mode_omits_sampling_for_models_that_pick_their_own() {
+        for model in [
+            "mistral-large-4",
+            "mistral-large-4-0",
+            "provider/Mistral-Large-4-0",
+        ] {
+            let mut body = json!({
+                "model": model,
+                "temperature": 0.5,
+                "top_p": 0.9,
+                "messages": [],
+            });
+            request(&mut body, Some(json!({})));
+            assert!(body.get("temperature").is_none(), "{model}");
+            assert!(body.get("top_p").is_none(), "{model}");
+            assert_eq!(body["reasoning_effort"], "high");
+        }
+
+        // A lookalike suffix is a different model and keeps its sampling.
+        let mut body = json!({
+            "model": "mistral-large-4-2512",
+            "top_p": 0.9,
+            "messages": [],
+        });
+        request(&mut body, Some(json!({})));
+        assert_eq!(body["temperature"], 1.0);
+        assert_eq!(body["top_p"], 0.9);
+
+        // Novibe requests keep the temperature default and client top_p.
+        let mut body = json!({
+            "model": "mistral-large-4-0",
+            "top_p": 0.9,
+            "messages": [],
+        });
+        request(&mut body, None);
+        assert_eq!(body["temperature"], 1.0);
+        assert_eq!(body["top_p"], 0.9);
+        assert!(body.get("metadata").is_none());
     }
 
     #[test]

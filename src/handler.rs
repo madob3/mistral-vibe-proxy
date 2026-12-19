@@ -20,7 +20,6 @@ use tracing::{info, warn};
 
 use crate::key;
 use crate::overflow::rewrite_overflow_response;
-use crate::python_tls::PythonTls;
 use crate::session::{self, AFFINITY_HEADER, Sessions};
 use crate::vibe::{self, VibeIdentity};
 use crate::{sanitize, transform};
@@ -34,8 +33,8 @@ const RESP_DROP_HEADERS: [&str; 2] = ["content-length", "transfer-encoding"];
 pub struct AppState {
     /// Shared client for upstream requests.
     pub client: wreq::Client,
-    pub python_tls: Option<PythonTls>,
-    pub upstream_timeout: Duration,
+    /// Shared client for chat completions, mirroring Vibe's transport pool.
+    pub chat_client: wreq::Client,
     /// Upstream base, e.g. `https://api.mistral.ai/v1` (no trailing slash).
     pub api_base: String,
     /// Optional key clients must present to the proxy itself.
@@ -166,9 +165,9 @@ async fn forward_chat(
         stream_requested
     );
 
-    // Vibe opens a new client for each completion, even with HTTP keep-alive.
-    let chat_client = build_client(state.upstream_timeout);
-    let request = chat_client.post(&url).bearer_auth(&key);
+    // Vibe borrows a client from a process-shared transport pool for each
+    // completion, so chat requests reuse pooled connections.
+    let request = state.chat_client.post(&url).bearer_auth(&key);
     let user_agent = match mode {
         ChatMode::Vibe => state.vibe.user_agent(),
         ChatMode::NoVibe => vibe::HTTPX_USER_AGENT.to_owned(),
@@ -178,7 +177,7 @@ async fn forward_chat(
         .header(header::USER_AGENT, user_agent);
     let request = chat_request(request, &headers, stream_requested);
 
-    let upstream_resp = match PythonTls::send(state.python_tls.as_ref(), request.body(body)).await {
+    let upstream_resp = match request.body(body).send().await {
         Ok(r) => r,
         Err(e) => {
             warn!("upstream request to {url} failed: {e}");
@@ -301,6 +300,7 @@ async fn forward_chat(
     }
 
     // Keep the chat client alive until the response stream is dropped.
+    let chat_client = state.chat_client.clone();
     let stream = upstream_resp.bytes_stream().map(move |chunk| {
         let _ = &chat_client;
         chunk.map_err(std::io::Error::other)
@@ -385,7 +385,22 @@ pub fn build_client(timeout: Duration) -> wreq::Client {
         .expect("failed to build HTTP client")
 }
 
-pub(crate) fn client_builder(timeout: Duration) -> wreq::ClientBuilder {
+/// The shared chat-completion client, with Vibe's transport-pool keepalive
+/// settings: a 30-second pool idle timeout and TCP keepalive probes after
+/// 30 seconds, in 10-second intervals, up to 3 probes
+/// (`harness/.../vibe/_http_pool.py`).
+pub fn build_chat_client(timeout: Duration) -> wreq::Client {
+    client_builder(timeout)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_keepalive_interval(Duration::from_secs(10))
+        .tcp_keepalive_retries(3)
+        .redirect(wreq::redirect::Policy::limited(10))
+        .build()
+        .expect("failed to build chat HTTP client")
+}
+
+fn client_builder(timeout: Duration) -> wreq::ClientBuilder {
     wreq::Client::builder()
         .http1_only()
         .default_headers(HeaderMap::from_iter([(
@@ -438,8 +453,7 @@ mod tests {
     fn keyless_chat_matches_the_sanitized_history_through_the_last_user() {
         let state = AppState {
             client: build_client(Duration::from_secs(5)),
-            python_tls: None,
-            upstream_timeout: Duration::from_secs(5),
+            chat_client: build_chat_client(Duration::from_secs(5)),
             api_base: String::new(),
             proxy_api_key: None,
             vibe: VibeIdentity::load(),
@@ -517,8 +531,7 @@ mod tests {
     fn novibe_chat_strips_metadata_and_tracks_history_separately() {
         let state = AppState {
             client: build_client(Duration::from_secs(5)),
-            python_tls: None,
-            upstream_timeout: Duration::from_secs(5),
+            chat_client: build_chat_client(Duration::from_secs(5)),
             api_base: String::new(),
             proxy_api_key: None,
             vibe: VibeIdentity::load(),

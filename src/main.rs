@@ -2,7 +2,6 @@ mod handler;
 mod key;
 mod model;
 mod overflow;
-mod python_tls;
 mod sanitize;
 mod session;
 mod transform;
@@ -17,8 +16,7 @@ use axum::routing::{get, post};
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::handler::{AppState, build_client};
-use crate::python_tls::PythonTls;
+use crate::handler::{AppState, build_chat_client, build_client};
 use crate::session::Sessions;
 use crate::vibe::VibeIdentity;
 
@@ -60,8 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
     let state = Arc::new(AppState {
         client: build_client(timeout),
-        python_tls: PythonTls::start(&api_base, timeout).await,
-        upstream_timeout: timeout,
+        chat_client: build_chat_client(timeout),
         api_base,
         proxy_api_key,
         vibe: vibe_identity,

@@ -14,7 +14,6 @@ use wreq::header::OrigHeaderMap;
 
 use crate::handler::{AppState, check_auth, openai_error};
 use crate::key;
-use crate::python_tls::PythonTls;
 use crate::vibe::{HTTPX_ACCEPT_ENCODING, HTTPX_USER_AGENT};
 
 pub async fn models_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -50,7 +49,7 @@ async fn forward_models(state: &AppState, key: &str, filter_vibe_catalog: bool) 
     let url = format!("{}/models", state.api_base);
     let request = model_list_request(&state.client, &url, key);
     let models_response = async {
-        let response = PythonTls::send(state.python_tls.as_ref(), request).await?;
+        let response = request.send().await?;
         let status = response.status();
         let headers = response.headers().clone();
         let body = response.bytes().await?;
@@ -176,7 +175,8 @@ async fn fetch_catalog_ids(
 
     let url = format!("{}/model-catalog?surface=vibe-code", state.api_base);
     let request = model_list_request(&state.client, &url, key);
-    let catalog = PythonTls::send(state.python_tls.as_ref(), request)
+    let catalog = request
+        .send()
         .await?
         .error_for_status()?
         .json::<Catalog>()
@@ -224,7 +224,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    use crate::handler::build_client;
+    use crate::handler::{build_chat_client, build_client};
     use crate::session::Sessions;
     use crate::vibe::VibeIdentity;
 
@@ -234,8 +234,7 @@ mod tests {
         let host = listener.local_addr().unwrap();
         let state = AppState {
             client: build_client(Duration::from_secs(5)),
-            python_tls: None,
-            upstream_timeout: Duration::from_secs(5),
+            chat_client: build_chat_client(Duration::from_secs(5)),
             api_base: format!("http://{host}/v1"),
             proxy_api_key: None,
             vibe: VibeIdentity::load(),

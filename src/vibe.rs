@@ -1,13 +1,13 @@
 //! The outbound fingerprint of the Mistral Vibe CLI, so proxied requests look
 //! like they came from `vibe` itself.
 //!
-//! Ground truth is vibe 3.2.0 (public source: github.com/mistralai/mistral-vibe,
+//! Ground truth is vibe 3.2.7 (public source: github.com/mistralai/mistral-vibe,
 //! plus a wire capture of a real headless run):
 //!
 //! - `user-agent: mistral-client-python/Mistral-Vibe/<version>` on chat requests
 //!   (`vibe/utils/http.py::get_user_agent`).
 //! - `x-affinity: <session id>` header on chat completions
-//!   (`vibe/_runtime_config.py::request_headers`), sharing the session id in
+//!   (`harness/.../vibe/_runtime_config.py::request_headers`), sharing the session id in
 //!   the request body's `metadata` for upstream prompt-cache routing.
 //! - `metadata` on `/v1/chat/completions`
 //!   (`vibe/core/telemetry/build_metadata.py::build_request_metadata`):
@@ -19,6 +19,14 @@
 //!   (set by the mistralai SDK from the `stream` flag).
 //! - httpx's `Accept-Encoding` and `Connection` defaults, with the SDK's
 //!   original HTTP/1.1 header spelling and order.
+//! - Chat completions borrow a client from a process-shared transport pool
+//!   (`harness/.../vibe/_http_pool.py`, since 3.2.1), with a 30-second
+//!   keepalive expiry and TCP keepalive probing after 30 seconds, in 10-second
+//!   intervals, up to 3 probes.
+//! - `mistral-large-4` and `mistral-large-4-0` pick their own sampling since
+//!   3.2.5, so their requests carry neither `temperature` nor `top_p`
+//!   (`completion_profile/known_models.py` and
+//!   `adapters/mistral.py::_sampling`).
 //!
 //! Clients can override per request with `x-vibe-*` headers (see `README`);
 //! those, and `x-opencode-*` companions, never reach upstream.
@@ -79,7 +87,7 @@ impl Formatter for AsciiJson {
 }
 
 /// Vibe version reported upstream (`Mistral-Vibe/<version>`).
-pub const DEFAULT_VIBE_VERSION: &str = "3.2.0";
+pub const DEFAULT_VIBE_VERSION: &str = "3.2.7";
 
 /// The interactive CLI's client identity (`vibe/cli-rust/src/startup/mod.rs`).
 pub const DEFAULT_ENTRYPOINT: &str = "cli";
